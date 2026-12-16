@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Plus,
-  FileText,
+  FileCheck2,
   FileWarning,
   Bug,
   Link2Off,
@@ -16,22 +16,93 @@ const flows = [
 ] as const;
 
 // Keep adjacent cards in separate bands. Choose a new height only offscreen.
-const delays = [-1.8, -6, -9.8, -14.1];
-function placePair(figure: HTMLElement, index: number) {
+const delays = [-1.58, -5.25, -8.58, -12.33];
+function placeCard(card: HTMLElement, index: number) {
   const direction = index % 2 ? 1 : -1;
-  const lane = String(direction * (0.38 + Math.random() * 0.62));
-  figure
-    .querySelectorAll<HTMLElement>(`.pass:nth-child(${index + 1})`)
-    .forEach((card) => {
-      card.style.setProperty("--lane", lane);
-    });
+  card.style.setProperty("--lane", String(direction * (0.48 + Math.random() * 0.52)));
+}
+
+// Interpolate between random samples instead of re-rolling dots every frame.
+function makeWave() {
+  const samples = Float32Array.from({ length: 2048 }, () => Math.random());
+  function noise(x: number) {
+    const i = Math.floor(x);
+    const t = x - i;
+    const a = samples[i & 2047];
+    return a + (samples[(i + 1) & 2047] - a) * t * t * (3 - 2 * t);
+  }
+  return { noise, offset: 0 };
+}
+
+function SignalWave({ visible }: { visible: boolean }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const pattern = useRef<ReturnType<typeof makeWave> | null>(null);
+  useEffect(() => {
+    const canvas = ref.current!;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    const wave = pattern.current ??= makeWave();
+    const { noise } = wave;
+    let frame = 0, last = 0;
+    function paint() {
+      const w = canvas.clientWidth, h = canvas.clientHeight;
+      ctx!.clearRect(0, 0, w, h);
+      ctx!.fillStyle = "#ff995f";
+      // Sample a moving wave on a fixed lattice so every dot stays sharp.
+      const step = w < 310 ? 5 : 6;
+      const rows = Math.max(1, Math.floor(h / (2 * step)));
+      for (let x = 2; x < w; x += step) {
+        const u = (x - wave.offset) / Math.max(w, 360);
+        const phase = u * 5 + .68 * noise(u * 7);
+        const peak = Math.max(0, Math.cos(phase * 2 * Math.PI)) ** 3;
+        const ripple = .16 * noise(u * 37 + 137) + .14 * noise(u * 71 + 503);
+        const height = .06 + ripple + peak * (.32 + .54 * noise(u * 9 + 87));
+        const skew = (noise(u * 23 + 311) - .5) * .46;
+        const limit = Math.ceil(rows * height * (1 + Math.abs(skew)));
+        for (let row = -limit; row <= limit; row++) {
+          const amplitude = rows * height * (1 + Math.sign(row) * skew);
+          const strength = Math.max(0, Math.min(1, amplitude - Math.abs(row) + .6));
+          const brightness = .52 + .48 * noise(x * 1.37 + row * 43);
+          ctx!.globalAlpha = strength * brightness * (.93 - .48 * Math.abs(row) / rows);
+          ctx!.fillRect(x, Math.round(h / 2) + row * step, 1.6, 1.6);
+        }
+      }
+    }
+    function tick(now: number) {
+      wave.offset += Math.min(50, now - last) * .038;
+      last = now;
+      paint();
+      frame = requestAnimationFrame(tick);
+    }
+    function sync() {
+      cancelAnimationFrame(frame);
+      canvas.width = canvas.clientWidth * 2;
+      canvas.height = canvas.clientHeight * 2;
+      ctx!.scale(2, 2);
+      last = performance.now();
+      paint();
+      if (visible && !reduced.matches && !document.hidden) frame = requestAnimationFrame(tick);
+    }
+    const observer = new ResizeObserver(sync);
+    observer.observe(canvas);
+    document.addEventListener("visibilitychange", sync);
+    reduced.addEventListener("change", sync);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      document.removeEventListener("visibilitychange", sync);
+      reduced.removeEventListener("change", sync);
+    };
+  }, [visible]);
+  return <canvas ref={ref} className="trace" />;
 }
 
 function Filter() {
   const [visible, setVisible] = useState(false);
   const figure = useRef<HTMLElement>(null);
   useEffect(() => {
-    flows.forEach((_, index) => placePair(figure.current!, index));
+    figure.current!.querySelectorAll<HTMLElement>(".pass").forEach(placeCard);
     const observer = new IntersectionObserver(([entry]) =>
       setVisible(entry.isIntersecting),
     );
@@ -44,47 +115,23 @@ function Filter() {
         <span>Threat signals</span>
         <span>Evidence report</span>
       </figcaption>
-      {[false, true].map((output) => (
-        <div
-          key={String(output)}
-          className={output ? "flow output" : "flow incoming"}
-          aria-hidden
-        >
-          <div className="trace">
-            {!output &&
-              Array.from({ length: 145 }, (_, i) => {
-                const spike = Math.pow(
-                  Math.abs(Math.sin(i * 0.087) * Math.cos(i * 0.23)),
-                  3,
-                );
-                return (
-                  <span
-                    key={i}
-                    style={{
-                      height: 6 + spike * 88 + Math.sin(i * 12) ** 2 * 14 + "%",
-                      animationDelay: -i * 0.13 + "s",
-                    }}
-                  />
-                );
-              })}
+      <div className="flow incoming" aria-hidden><SignalWave visible={visible} /></div>
+      <div className="flow output" aria-hidden><div className="trace" /></div>
+      <div className="conveyor" aria-hidden>
+        {flows.map(([Icon, label, report], i) => (
+          <div
+            key={label}
+            className="pass"
+            style={{ animationDelay: delays[i] + "s" }}
+            onAnimationIteration={(event) => {
+              if (event.animationName === "flowAcross") placeCard(event.currentTarget, i);
+            }}
+          >
+            <span className="threatCard"><span><Icon size={17} />{label}</span></span>
+            <span className="evidenceCard"><span><FileCheck2 size={17} />{report}</span></span>
           </div>
-          <div className="conveyor">
-            {flows.map(([Icon, label, report], i) => (
-              <div
-                key={label}
-                className="pass"
-                style={{ animationDelay: delays[i] + "s" }}
-                onAnimationIteration={output ? undefined : () => placePair(figure.current!, i)}
-              >
-                <span>
-                  {output ? <FileText size={17} /> : <Icon size={17} />}
-                  {output ? report : label}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      ))}
+        ))}
+      </div>
     </figure>
   );
 }
@@ -99,7 +146,7 @@ export default function Guide({
   const topics = [
     [
       "URLs and domains",
-      "For links, only the host leaves your browser. Paths, queries and fragments stay private. A host report cannot verify an individual page.",
+      "For links, only the host leaves your browser. Google’s favicon service also receives the host to look up its icon. Paths, queries and fragments stay private. A host report cannot verify an individual page.",
       routes.domains,
     ],
     [
@@ -114,13 +161,13 @@ export default function Guide({
     ],
   ] as const;
   return (
-    <>
+    <div className="guideFrame">
       <Filter />
-      <section className="wrap guide">
+      <section className="guide">
         <div>
           <h2>What gets checked?</h2>
           <p>
-            Check sends the host, IP address or hash to the listed providers.
+            Live checks send the host, IP address or hash to configured providers.
             They may log it.
           </p>
         </div>
@@ -132,17 +179,17 @@ export default function Guide({
                 <Plus size={18} />
               </summary>
               <p>{body}</p>
-              <small>{list?.join("  ·  ") || "No providers available"}</small>
+              {list && <small>{list.join("  ·  ") || "No providers available"}</small>}
             </details>
           ))}
           {hasAi && (
             <details>
               <summary>
-                Gemini explanations
+                AI explanations
                 <Plus size={18} />
               </summary>
               <p>
-                Gemini automatically explains each report using provider
+                Gemini can explain a report using provider
                 names, verdict counts and report status. Your input stays out
                 of the AI request. TrustIssues calculates the score
                 separately.
@@ -151,6 +198,6 @@ export default function Guide({
           )}
         </div>
       </section>
-    </>
+    </div>
   );
 }

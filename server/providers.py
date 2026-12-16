@@ -1,11 +1,34 @@
 """Existing public reports only. Keys and response bodies stay server-side."""
 import asyncio
+import base64
 import os
 import json
 import re
 from datetime import datetime,timezone
 import httpx
 VT="VirusTotal"
+
+
+async def favicon(client, domain):
+    # Only contact the fixed icon service. Never follow a redirect to a submitted host.
+    params = dict(client="SOCIAL", type="FAVICON", fallback_opts="TYPE,SIZE,URL",
+                  url="http://" + domain, size=64)
+    try:
+        async with asyncio.timeout(1.5):
+            async with client.stream("GET", "https://t0.gstatic.com/faviconV2",
+                                     params=params, headers={"Accept": "image/png"},
+                                     follow_redirects=False) as response:
+                if response.status_code != 200 or response.headers.get("content-type") != "image/png":
+                    return None
+                image = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(image) + len(chunk) > 65536:
+                        return None
+                    image.extend(chunk)
+                if image.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+    except (httpx.HTTPError, TimeoutError, OSError):
+        return None
 
 def record(name, fact, signal="none", date=None, status="Report"):
     return dict(name=name, fact=fact, signal=signal, date=date, status=status)
@@ -185,7 +208,7 @@ async def explain(client,result):
             "When counts are present, state the malicious and undetected counts, if supplied. "
             "Explain actual gaps or disagreements. No record and undetected are inconclusive. "
             "Only discuss old data or failures if present. No malicious votes is not a warning. "
-            "Cite each claim using separate source IDs in square brackets. Never invent facts. "
+            "Name the relevant provider in each sentence. Cite each claim using separate source IDs in square brackets. Never invent facts. "
             "Use [E1] format for citations. Do not use the words safe, safety, secure, clean or legitimate. No URLs, scores or filler. Data: "+json.dumps(facts))
     for attempt in range(2):
         r=await client.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent",

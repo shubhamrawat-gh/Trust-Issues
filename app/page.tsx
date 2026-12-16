@@ -1,7 +1,8 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
-import { ArrowRight, Link2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Link2 } from "lucide-react";
 import Guide from "./Signal";
+import ScanGlobe from "./ScanGlobe";
 import Report, { type Result } from "./Report";
 
 // Animate the placeholder only. The input's value and accessible name remain stable.
@@ -44,32 +45,65 @@ function useHint(active: boolean) {
   return hint;
 }
 
+type Scan = { target: string; providers: string[] };
+
+function Scanning({ scan, back }: { scan: Scan; back: () => void }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const start = performance.now();
+    const timer = window.setInterval(() => {
+      setSeconds(Math.floor((performance.now() - start) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return (
+    <article className="scanning">
+      <button className="scanBack" onClick={back}>
+        <ArrowLeft size={16} /> Back
+      </button>
+      <section className="scanStage" role="status">
+        <ScanGlobe />
+        <h1 className={scan.target.length > 32 ? "digest" : undefined}>{scan.target}</h1>
+        <p>
+          <span>Scanning for threats…</span>
+          <time aria-hidden="true">{seconds}s</time>
+        </p>
+        <small>{scan.providers.join(" · ")}</small>
+      </section>
+    </article>
+  );
+}
+
 export default function Page() {
   const [input, setInput] = useState("");
-  const [focused, setFocused] = useState(false),
-    [enabled, setEnabled] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [routes, setRoutes] = useState<Record<string, string[]>>({});
   const [hasAi, setHasAi] = useState(false);
-  const [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [scan, setScan] = useState<Scan | null>(null);
+  const busy = !!scan;
   const [result, setResult] = useState<Result | null>(null);
-  const hint = useHint(!focused && !input && !result);
+  const hint = useHint(!focused && !input && !result && !busy);
   const ref = useRef<HTMLInputElement>(null),
     seq = useRef(0);
   useEffect(() => {
-    fetch("/api/config")
-      .then((r) => r.json())
-      .then((d) => {
-        if (!d.live) setError("Live checks are unavailable.");
-        setEnabled(d.live);
-        setRoutes(d.routes);
-        setHasAi(d.ai);
+    const controller = new AbortController();
+    fetch("/api/config", { signal: controller.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((config) => {
+        if (config?.live) {
+          setRoutes(config.routes);
+          setHasAi(config.ai);
+        }
       })
-      .catch(() => setError("Live checks unavailable. Refresh to retry."));
+      .catch(() => {}); // Retry on submission if startup is slow.
+    return () => controller.abort();
   }, []);
+
   function reset() {
     seq.current++;
-    setBusy(false);
+    setScan(null);
 
     setInput("");
     setError("");
@@ -81,24 +115,42 @@ export default function Page() {
       : target.includes(":") || /^[\d.]+$/.test(target)
         ? "ip_addresses"
         : "domains";
-    const recipients = routes[kind];
-    if (!recipients?.length)
-      return setError("No providers available for this indicator.");
     const ticket = ++seq.current;
-    setBusy(true);
+    setScan({
+      target,
+      providers: routes[kind] ?? [],
+    });
+    window.scrollTo(0, 0);
     setError("");
     setResult(null);
     try {
+      let recipients = routes[kind];
+      if (!recipients) {
+        const config = await fetch("/api/config");
+        if (!config.ok) throw Error("Live checks unavailable. Refresh to retry.");
+        const data = await config.json();
+        if (ticket !== seq.current) return;
+        if (!data.live) throw Error("Live checks are unavailable.");
+        setRoutes(data.routes);
+        setHasAi(data.ai);
+        recipients = data.routes[kind];
+        setScan((s) => s && { ...s, providers: recipients ?? [] });
+      }
+      if (!recipients?.length) throw Error("No providers available for this indicator.");
       const response = await fetch("/api/check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ value: target, recipients, ai: true }),
       });
+      if (response.status === 429) {
+        const wait = response.headers.get("Retry-After");
+        throw Error(wait
+          ? `Another check just started. Try again in ${wait} seconds.`
+          : "Daily check limit reached. Try again after midnight UTC.");
+      }
       if (!response.ok)
         throw Error(
-          response.status === 429
-            ? "Limit reached. Allow 16 seconds between checks, up to 40 daily."
-            : response.status === 400
+          response.status === 400
               ? "Only a public host or SHA-256 is eligible."
               : "Check unavailable. Try again later.",
         );
@@ -112,14 +164,13 @@ export default function Page() {
       if (ticket === seq.current)
         setError(e instanceof Error ? e.message : "Check unavailable");
     } finally {
-      if (ticket === seq.current) setBusy(false);
+      if (ticket === seq.current) setScan(null);
     }
   }
   function submit() {
     if (busy) return;
     const v = input.trim();
     if (!v) return setError("Enter a URL, domain, IP address or SHA-256 hash.");
-    if (!enabled) return setError("Live checks unavailable. Refresh to retry.");
     let target = v.toLowerCase();
     if (/^https?:\/\//i.test(v)) {
       try {
@@ -169,8 +220,10 @@ export default function Page() {
           </a>
         </div>
       </header>
-      <main className={result ? "wrap" : undefined}>
-        {result ? (
+      <main className={result || scan ? "wrap" : undefined}>
+        {scan ? (
+          <Scanning scan={scan} back={reset} />
+        ) : result ? (
           <Report
             r={result}
             url={/^https?:/i.test(input.trim())}
@@ -243,14 +296,13 @@ export default function Page() {
                       onFocus={() => setFocused(true)}
                       onBlur={() => setFocused(false)}
                       value={input}
-                      readOnly={busy}
                       onChange={(e) => {
                         setInput(e.target.value);
                         setError("");
                       }}
                     />
-                    <button className="black" disabled={busy} aria-live="polite">
-                      {busy ? "Checking…" : "Check"}
+                    <button className="black">
+                      Check
                       <ArrowRight size={18} />
                     </button>
                   </div>

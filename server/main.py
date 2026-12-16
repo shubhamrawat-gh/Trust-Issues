@@ -2,17 +2,21 @@ import os, asyncio, ipaddress, re, time
 from threading import Lock
 from dotenv import load_dotenv
 from . import providers
+from math import ceil
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import httpx
 import psycopg
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 
 load_dotenv(Path(__file__).resolve().parents[1]/".env",interpolate=False)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 DB = os.getenv("DATABASE_URL")
+DAILY_LIMIT = int(os.getenv("DAILY_CHECK_LIMIT") or "40")
+if not 1 <= DAILY_LIMIT <= 200:
+    raise ValueError("DAILY_CHECK_LIMIT must be between 1 and 200")
 MODE=os.getenv("ENABLE_LIVE","off")
 LIVE=MODE=="local" or (MODE=="yes" and bool(DB))
 RATINGS = [
@@ -54,6 +58,11 @@ def rating(score):
 
 @app.middleware("http")
 async def protect(request, call_next):
+    if request.method == "POST":
+        size = request.headers.get("content-length", "")
+        if not size.isdecimal() or len(size)>5 or int(size)>4096:
+            from starlette.responses import Response
+            return Response(status_code=413)
     response = await call_next(request)
     response.headers.update({"Cache-Control":"no-store","Referrer-Policy":"no-referrer",
                              "X-Content-Type-Options":"nosniff","Content-Security-Policy":
@@ -81,7 +90,7 @@ def assess(subject,scope,sources,now):
     rule = rating(score)
     band,action = RATINGS[rule-1]
     drivers = [row["ref"] for row in rows if score is not None and row["priority"] == score]
-    reasons=[f'{r["name"]} [{r["ref"]}] — {r["fact"]}' + (" (outside the freshness window)" if r["stale"] else "") for r in rows]
+    reasons=[f'{r["name"]} [{r["ref"]}] â€” {r["fact"]}' + (" (outside the freshness window)" if r["stale"] else "") for r in rows]
     if any(row["priority"] == 10 for row in rows) and rule<=3: reasons.append("The reports disagree. A negative finding cannot cancel a warning")
     return dict(subject=subject,scope=scope,rows=rows,answered=answered,rule=rule,band=band,
                 score=score,action=action,at=now.isoformat(),policy="0.2",drivers=drivers,
@@ -89,7 +98,7 @@ def assess(subject,scope,sources,now):
 
 @app.get("/api/config")
 def config():
-    return dict(live=LIVE,routes=providers.routes(),ai=bool(os.getenv("GEMINI_API_KEY")))
+    return dict(live=LIVE,routes=providers.routes(),ai=bool(os.getenv("GEMINI_API_KEY")),history=False)
 
 def target(value):
     if re.fullmatch("[a-fA-F0-9]{64}",value): return "files",value.lower()
@@ -117,25 +126,55 @@ last_call=0
 used=0
 day=None
 
-def reserve():
-    global last_call,used,day
+def check_budget(calls, elapsed, interval):
+    if calls >= DAILY_LIMIT:
+        raise HTTPException(429, "Daily allowance exhausted")
+    if elapsed < interval:
+        wait = max(1, ceil(interval - elapsed))
+        raise HTTPException(429, "Checks too close together", headers={"Retry-After": str(wait)})
+
+def reserve(names):
+    global last_call, used, day
     if DB:
-        with psycopg.connect(DB,connect_timeout=2,prepare_threshold=None) as db:
-            db.execute("set local statement_timeout='1s'")
-            return db.execute("""update classroom.usage set
-                calls=case when date_utc=(now() at time zone 'UTC')::date then calls+1 else 1 end,
-                date_utc=(now() at time zone 'UTC')::date,last_call=now()
-                where id=1 and last_call < now()-interval '16 seconds'
-                and (calls<40 or date_utc<>(now() at time zone 'UTC')::date) returning calls""").fetchone() is not None
+        with psycopg.connect(DB, connect_timeout=5, prepare_threshold=None) as db:
+            db.execute("set local statement_timeout = '2s'")
+            return reserve_in_db(db, names)
     with lock:
-        today=datetime.now(timezone.utc).date()
-        if day!=today: used,day=0,today
-        if used>=40 or time.time()-last_call<16:return False
-        used+=1
-        last_call=time.time()
+        today = datetime.now(timezone.utc).date()
+        if day != today:
+            used, day = 0, today
+        check_budget(used, time.time() - last_call, 16)
+        used += 1
+        last_call = time.time()
         return True
 
-from fastapi import Request
+def reserve_in_db(db, names):
+    # Serialize the quota decision, then release the lock before contacting any provider.
+    row = db.execute("""
+        select date_utc, calls, last_call, last_vt
+        from classroom.usage where id = 1 for update
+    """).fetchone()
+    if row is None:
+        raise HTTPException(503, "Quota unavailable")
+    day_used, count, previous, vt = row
+    now = db.execute("select clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
+    if day_used != now.date():
+        count = 0
+    available = vt is None or (now - vt).total_seconds() >= 16
+    # When another reputation provider can answer, allow a partial report.
+    alternatives = set(names) - {providers.VT, providers.INFO, providers.OTX}
+    check_budget(count, (now - previous).total_seconds() if previous else 16, 3)
+    if providers.VT in names and not available and not alternatives:
+        check_budget(count, (now - vt).total_seconds(), 16)
+    use_vt = providers.VT in names and available
+    updated = db.execute("""
+        update classroom.usage set date_utc = %s, calls = %s, last_call = %s, last_vt = %s
+        where id = 1 returning calls
+    """, (now.date(), count + 1, now, now if use_vt else vt)).fetchone()
+    if not updated:
+        raise HTTPException(503, "Quota unavailable")
+    return use_vt
+
 @app.post("/api/check")
 async def live(data:Lookup,request:Request):
     if not LIVE:raise HTTPException(403)
@@ -146,12 +185,19 @@ async def live(data:Lookup,request:Request):
     names=providers.routes()[kind]
     if not names or names!=data.recipients: raise HTTPException(400)
     try:
-        permitted=await asyncio.wait_for(asyncio.to_thread(reserve),3)
+        use_vt = await asyncio.wait_for(asyncio.to_thread(reserve, names), 8)
     except (psycopg.Error,TimeoutError):
         raise HTTPException(503) from None
-    if not permitted: raise HTTPException(429)
     async with httpx.AsyncClient(timeout=4,trust_env=False,headers={"Accept-Encoding":"identity","Accept":"application/json"}) as client:
-        items=await asyncio.gather(*(providers.lookup(client,name,kind,value) for name in names))
+        async def lookup(name):
+            if name == providers.VT and not use_vt:
+                return dict(providers.missing(name, "Limited"), fact="Skipped during the 16-second VirusTotal cooldown")
+            return await providers.lookup(client, name, kind, value)
+        checks = [lookup(name) for name in names]
+        if kind == "domains":
+            checks.append(providers.favicon(client, value))
+        items = await asyncio.gather(*checks)
+        icon = items.pop() if kind == "domains" else None
         rows=[item for name,item in zip(names,items) if name!=providers.INFO]
         result=assess(value,{"domains":"Domain","files":"File hash","ip_addresses":"IP address"}[kind],
                       rows,datetime.now(timezone.utc))
@@ -163,6 +209,8 @@ async def live(data:Lookup,request:Request):
                 result["ai"]=await asyncio.wait_for(providers.explain(client,result),14)
             except (httpx.HTTPError,KeyError,IndexError,ValueError,TypeError,AttributeError,TimeoutError):
                 result["ai"]=None
-        return result
+    if icon:
+        result["favicon"] = icon
+    return result
 
 app.mount("/",StaticFiles(directory=Path(__file__).resolve().parents[1]/"out",html=True,check_dir=False))

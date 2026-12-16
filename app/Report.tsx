@@ -1,12 +1,18 @@
 import Evidence, { type EvidenceData } from "./Evidence";
+import { useState } from "react";
 import {
   ArrowLeft,
   Printer,
   CircleHelp,
   FileText,
+  Sparkles,
+  Globe2,
+  Network,
+  Fingerprint,
   ChevronDown,
 } from "lucide-react";
 export type Result = {
+  favicon?: string;
   policy: string;
   drivers: string[];
   subject: string;
@@ -34,25 +40,40 @@ export type Result = {
   }[];
 };
 
+function SummaryText({ report }: { report: Result }) {
+  const text = (report.ai || report.explanation).replace(/\s*\[E\d+\]/g, "");
+  const services = /(Virus\s?Total|ThreatFox|(?:Google )?Safe Browsing|(?:AlienVault )?OTX|AlienVault|AbuseIPDB|MalwareBazaar|IPinfo)/gi;
+  return text.split(services).map((part, index) =>
+    index % 2 ? <strong key={index}>{part}</strong> : part,
+  );
+}
+
+function SubjectIcon({ report }: { report: Result }) {
+  const [failed, setFailed] = useState(false);
+  if (report.scope === "IP address") return <Network />;
+  if (report.scope === "File hash") return <Fingerprint />;
+  if (!failed && report.favicon?.startsWith("data:image/png;base64,")) {
+    return <img src={report.favicon} alt="" onError={() => setFailed(true)} />;
+  }
+  return <Globe2 />;
+}
+
 function Dial({ score }: { score: number | null }) {
   return (
     <div className="dial">
-      <svg viewBox="0 0 180 105" aria-hidden="true">
-        {Array.from({ length: 51 }, (_, i) => (
-          <path
-            key={i}
-            transform={"rotate(" + (i * 3.6 - 90) + " 90 91)"}
-            d={i % 5 ? "M90 8v12" : "M90 8v17"}
-            strokeWidth="2.6"
-            stroke={
-              score !== null && i * 2 <= score ? "currentColor" : "#e3e3e3"
-            }
-          />
-        ))}
+      <svg viewBox="0 0 180 180" fill="none" aria-hidden="true">
+        <circle cx="90" cy="90" r="84" pathLength="100" stroke="currentColor"
+          strokeWidth="6" strokeDasharray=".28 .72" opacity=".28" />
+        <circle cx="90" cy="90" r="71" stroke="#e4e8e7" strokeWidth="10" />
+        {!!score && (
+          <circle className="scoreArc" cx="90" cy="90" r="71" pathLength="100"
+            transform="rotate(-90 90 90)" stroke="currentColor" strokeLinecap="round"
+            strokeWidth="10" strokeDasharray={score + " 100"} />
+        )}
       </svg>
       <div>
         {score ?? "—"}
-        <small>{score === null ? "Unscored" : " / 100"}</small>
+        <small>{score === null ? "Unscored" : "out of 100"}</small>
       </div>
     </div>
   );
@@ -134,11 +155,12 @@ export default function Report({
       <div className="eyeline">
         {r.scope} report · {r.at.slice(0, 10)} · {r.at.slice(11, 16)} UTC
       </div>
-      <h1 className={r.subject.length > 32 ? "digest" : undefined}>
-        {r.subject}
+      <h1 className={r.subject.length > 32 ? "subject digest" : "subject"}>
+        <span className="subjectIcon" aria-hidden="true"><SubjectIcon report={r} /></span>
+        <span>{r.subject}</span>
       </h1>
       {url && <p>Host only. The specific page was not checked.</p>}
-      {r.network && <p>IPinfo · {r.network}</p>}
+      {r.network && <p><a href="https://ipinfo.io/" rel="noreferrer">IPinfo</a> · {r.network}</p>}
       <div className="summaryGrid">
         <section className="sheet verdict">
           <div>
@@ -155,35 +177,19 @@ export default function Report({
         </section>
         <Findings r={r} />
       </div>
-      <section className="interpret">
+      <section className={r.ai ? "interpret aiSummary" : "interpret"}>
         <h2>
-          <FileText size={19} />
-          {r.ai ? "Gemini explanation" : "Report summary"}
+          {r.ai ? <Sparkles size={21} /> : <FileText size={19} />}
+          {r.policy === "Preview" ? "AI summary · Preview" : r.ai ? "AI summary" : "Report summary"}
         </h2>
         <div>
           {!r.ai && (
             <small>
-              {r.answered ? "Gemini unavailable." : "No sources responded."}{" "}
+              {r.answered ? "AI summary unavailable." : "No sources responded."}{" "}
               Showing the rule-based summary.
             </small>
           )}
-          <p>
-            {(r.ai || r.explanation).split(/(\[E\d+\])/).map((part, i) =>
-              /^\[E\d+\]$/.test(part) ? (
-                <button
-                  key={i}
-                  aria-label={"Focus evidence " + part.slice(1, -1)}
-                  onClick={() =>
-                    document.getElementById(part.slice(1, -1))?.focus()
-                  }
-                >
-                  {part.slice(1, -1)}
-                </button>
-              ) : (
-                part
-              ),
-            )}
-          </p>
+          <p><SummaryText report={r} /></p>
         </div>
       </section>
       <h2>Source evidence</h2>
@@ -234,7 +240,7 @@ export default function Report({
           <a href="https://safebrowsing.google.com/" rel="noreferrer">
             Google
           </a>
-          . This page may be dangerous.
+          . The HTTPS homepage may be dangerous. See <a href="https://developers.google.com/search/docs/monitor-debug/security/social-engineering" rel="noreferrer">deceptive sites</a> and <a href="https://developers.google.com/search/docs/monitor-debug/security/malware" rel="noreferrer">harmful software</a>.
         </p>
       )}
       {details && <Evidence data={details} />}

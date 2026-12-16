@@ -244,15 +244,6 @@ form p {
   color: #656565;
   opacity: 1;
 }
-.entry button:disabled svg {
-  animation: working 0.85s ease-in-out infinite alternate;
-}
-@keyframes working {
-  to {
-    transform: translateX(5px);
-    opacity: 0.45;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
@@ -277,24 +268,29 @@ form p {
     margin-bottom: 26px;
   }
 }
+.guideFrame {
+  --gutter: max(5.5%, (100% - 1280px) / 2);
+  padding-inline: var(--gutter);
+  background: radial-gradient(#dedfdd .8px, transparent 1px) center top / 15px 15px;
+}
 .signal {
   margin: 0;
   display: grid;
   grid-template-columns: 1fr 1fr;
   position: relative;
-  height: clamp(330px, 35vw, 450px);
+  height: clamp(288px, 27vw, 364px);
   isolation: isolate;
-  background: #151515;
-  color: white;
+  background: #343334;
+  color: #faf8f6;
   overflow: hidden;
 }
 .flowTitle {
   position: absolute;
-  inset: 11% 0 auto;
+  inset: 9% 0 auto;
   display: grid;
   grid-template-columns: 1fr 1fr;
   text-align: center;
-  font-size: clamp(23px, 3.1vw, 46px);
+  font-size: clamp(23px, 3vw, 40px);
   letter-spacing: -0.055em;
   line-height: 1.1;
   font-weight: 510;
@@ -302,106 +298,131 @@ form p {
 }
 .flow {
   position: relative;
-  overflow: hidden;
+}
+.incoming {
+  background: radial-gradient(ellipse at 82% 62%, #49403b, #343335 78%);
 }
 .output {
-  background: #ff5b16;
-  color: #17120f;
+  background: #eef1ef;
 }
 .flowTitle span:last-child {
-  color: #1c130f;
+  color: #202925;
 }
 .conveyor {
   position: absolute;
-  inset: 60% auto auto 0;
-  width: 200%;
+  inset: 60% 0 auto;
+  --cycle: 14s;
+  --lane-height: clamp(56px, 5.5vw, 78px);
+  --chip: 46px;
+  --gap: 10px;
+  --travel: calc(50% + 90px);
 }
-.output .conveyor {
-  left: -100%;
+.conveyor::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  width: 1px;
+  top: -140px;
+  height: 270px;
+  background: linear-gradient(transparent, #a7b4ae, transparent);
 }
 .pass {
   position: absolute;
   width: 100%;
-  display: flex;
-  justify-content: center;
-  animation: flowAcross 16s linear infinite;
-  top: -23px;
+  display: grid;
+  place-items: center;
+  top: calc(var(--lane, 0) * var(--lane-height) - var(--chip) / 2);
+  animation: flowAcross var(--cycle) linear infinite;
 }
-.pass span {
-  font-size: 14px;
-  letter-spacing: -0.02em;
+.pass > * {
+  grid-area: 1 / 1;
+}
+.pass > span {
   display: flex;
   align-items: center;
-  gap: 10px;
-  border-radius: 7px;
-  height: 46px;
-  padding: 0 16px;
+  height: var(--chip);
+  padding: 0 calc((var(--chip) - 19px) / 2);
+  border-radius: 11px;
+  border: 1px solid #635c58;
+  background: #393637;
+  color: white;
+  font-size: 14px;
+  letter-spacing: -.02em;
+  animation: foldChip var(--cycle) cubic-bezier(.4,0,.25,1) infinite;
+  animation-delay: inherit;
+}
+.pass > span > span {
+  display: flex;
+  align-items: center;
+  gap: var(--gap);
   white-space: nowrap;
-  border: 1px solid #ffffff36;
-  background: #1f1f1ff5;
+  animation: foldLabel var(--cycle) cubic-bezier(.4,0,.25,1) infinite;
+  animation-delay: inherit;
 }
-.incoming .pass svg {
-  color: #ff7541;
+.threatCard svg {
+  color: #ffab78;
 }
-.flow .pass:nth-child(odd) { --lane: -0.7; }
-.flow .pass:nth-child(even) { --lane: 0.55; }
-.flow .pass span {
-  transform: translateY(calc(var(--lane, 0) * clamp(68px, 7vw, 100px)));
-}
-.output .pass span {
-  background: #ff692b;
-  border-color: #40180770;
+.pass .evidenceCard {
+  background: #137559;
+  border-color: #10684f;
   font-weight: 520;
+}
+.pass .evidenceCard, .pass .evidenceCard span {
+  animation-direction: reverse;
+}
+@keyframes flowAcross {
+  from { transform: translateX(calc(-1 * var(--travel))); }
+  to { transform: translateX(var(--travel)); }
+}
+/* Keep the label's layout fixed. Slide the icon to center as the mask closes. */
+@keyframes foldLabel {
+  0%, 46% { transform: translateX(0); clip-path: inset(0); }
+  48.8%, 100% {
+    transform: translateX(calc(50% - 8.5px));
+    clip-path: inset(0 calc(100% - 17px) 0 0);
+  }
+}
+@keyframes foldChip {
+  0%, 46% {
+    clip-path: inset(0 round 11px);
+    transform: perspective(240px) rotateY(0);
+  }
+  48.8% {
+    clip-path: inset(0 calc(50% - var(--chip) / 2) round 11px);
+    transform: perspective(240px) rotateY(0);
+    animation-timing-function: cubic-bezier(.45,0,.8,.65);
+  }
+  50%, 100% {
+    clip-path: inset(0 calc(50% - var(--chip) / 2) round 11px);
+    transform: perspective(240px) rotateY(90deg);
+    visibility: hidden;
+  }
 }
 .trace {
   position: absolute;
   top: 60%;
   width: 100%;
-  border-top: 1px dashed #ffffff54;
-  display: flex;
-  justify-content: space-around;
 }
 .incoming .trace {
-  height: 45%;
+  height: 57%;
+  background: radial-gradient(#ff995f13 .8px, transparent 1px) center / 6px 6px;
   transform: translateY(-50%);
-  align-items: center;
-  border: 0;
-}
-.incoming .trace:before {
-  content: "";
-  position: absolute;
-  inset: 50% 0 auto;
-  border-top: 1px dashed #ffffff45;
-}
-.trace span {
-  width: 2px;
-  background: repeating-linear-gradient(#ec6d35 0 2px, transparent 2px 5px);
-  opacity: 0.65;
-  animation: pulseTrace 2s ease-in-out infinite alternate;
+  mask-image: linear-gradient(transparent, black 23% 77%, transparent);
 }
 .output .trace {
-  border-color: #3b160965;
+  height: 2px;
+  background: radial-gradient(circle at 2px 1px, #71978a .85px, transparent 1px) 0 0 / 6px 2px;
 }
 .signal[data-stop="true"] * {
   animation-play-state: paused;
 }
-@keyframes flowAcross {
-  from {
-    transform: translateX(-60%);
-  }
-  to {
-    transform: translateX(60%);
-  }
-}
-@keyframes pulseTrace {
-  to {
-    transform: scaleY(0.42);
-    opacity: 0.3;
-  }
-}
 @media (max-width: 650px) {
+  .guideFrame {
+    --gutter: 4%;
+    background-size: 10px 10px;
+  }
   .signal {
-    height: 278px;
+    height: 248px;
   }
   .flowTitle {
     font-size: clamp(20px, 5vw, 26px);
@@ -410,43 +431,35 @@ form p {
     max-width: 8ch;
     margin: auto;
   }
-  .pass span {
+  .conveyor {
+    --chip: 36px;
+    --gap: 5px;
+    --lane-height: 43px;
+  }
+  .pass > span {
     font-size: 11px;
-    padding: 0 6px;
-    gap: 4px;
-    height: 36px;
   }
-  .pass {
-    top: -18px;
-  }
-  .flow .pass span {
-    transform: translateY(calc(var(--lane, 0) * 48px));
+  .conveyor::before {
+    top: -92px;
+    height: 185px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .flow .pass span {
-    transform: none;
+  .pass { display: none; }
+  .pass:first-child {
+    display: grid;
+    top: calc(var(--chip) / -2);
+    grid-template-columns: 1fr 1fr;
   }
-  .pass {
-    display: none;
-  }
-  .incoming .pass:first-child,
-  .output .pass:first-child {
-    display: flex;
-    top: -18px;
-    transform: translateX(-25%);
-  }
-  .output .pass:first-child {
-    transform: translateX(25%);
-  }
+  .pass .evidenceCard { grid-column: 2; }
 }
 .guide {
   display: grid;
   grid-template-columns: 1fr 1.15fr;
-  gap: 10%;
-  border-top: 1px solid #ddd;
-  margin: 68px auto 0;
-  padding: 65px 0 105px;
+  gap: 7%;
+  background: white;
+  border-inline: 1px solid #e7e7e7;
+  padding: clamp(32px, 3vw, 48px) clamp(20px, 3.5vw, 54px) 54px;
 }
 .guide h2 {
   font-size: clamp(32px, 3.6vw, 52px);
@@ -521,6 +534,75 @@ details[open] p {
   justify-content: space-between;
   margin-bottom: 32px;
 }
+.scanning {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  max-width: 1100px;
+  min-height: calc(100svh - var(--nav-height) - 1px);
+  margin: auto;
+  padding: 18px 0 clamp(40px, 12svh, 140px);
+  animation: enterScan .42s cubic-bezier(.2,.7,.25,1);
+}
+.scanBack {
+  justify-self: start;
+  min-height: 44px;
+}
+.scanStage {
+  align-self: center;
+  text-align: center;
+  min-width: 0;
+}
+.scanStage canvas {
+  display: block;
+  width: min(100%, clamp(210px, 49svh, 372px));
+  height: auto;
+  margin: 0 auto;
+}
+.scanStage h1 {
+  margin: 22px auto 10px;
+  font-size: clamp(29px, 4.2vw, 42px);
+  line-height: 1.12;
+  letter-spacing: -.055em;
+  overflow-wrap: anywhere;
+}
+.scanStage .digest {
+  max-width: 36ch;
+  font: 500 clamp(16px, 2vw, 22px)/1.35 monospace;
+  letter-spacing: -.025em;
+}
+.scanStage p {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  color: #434348;
+  font-size: 17px;
+  letter-spacing: -.03em;
+}
+.scanStage time {
+  border-left: 1px solid #d7d7d9;
+  padding-left: 12px;
+  margin-left: 12px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.scanStage small {
+  display: block;
+  font-size: 13px;
+  text-wrap: balance;
+  min-height: 1.5em;
+  color: #707076;
+  margin-top: 8px;
+}
+@keyframes enterScan {
+  from { opacity: 0; transform: translateY(10px) scale(.98); }
+}
+.report .summaryGrid {
+  animation: appear 360ms ease-out;
+}
+.report .interpret {
+  animation: appear 360ms 90ms backwards;
+}
 .toolbar button {
   min-height: 38px;
 }
@@ -542,6 +624,29 @@ details[open] p {
   font-size: clamp(34px, 4vw, 54px);
   overflow-wrap: anywhere;
   margin: 5px 0 10px;
+}
+.subject {
+  display: flex;
+  align-items: center;
+  gap: .32em;
+}
+.subjectIcon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 1.08em;
+  height: 1.08em;
+  min-width: 32px;
+  min-height: 32px;
+  border: 1px solid #e4e4e4;
+  border-radius: 28%;
+  color: #444;
+  background: white;
+}
+.subjectIcon :is(svg, img) {
+  width: 67%;
+  height: 67%;
+  object-fit: contain;
 }
 .report p {
   color: #505050;
@@ -582,6 +687,8 @@ details[open] p {
 }
 .dial {
   position: relative;
+  width: min(100%, 176px);
+  justify-self: center;
   color: var(--tone);
   text-align: center;
   container-type: inline-size;
@@ -589,27 +696,26 @@ details[open] p {
 .dial svg {
   width: 100%;
   display: block;
-  animation: sweep 0.6s ease-out;
 }
-@keyframes sweep {
-  from {
-    clip-path: inset(0 100% 0 0);
-  }
-  to {
-    clip-path: inset(0);
-  }
+.scoreArc {
+  animation: fillScore .85s cubic-bezier(.22,.75,.3,1) both;
+}
+@keyframes fillScore {
+  from { stroke-dasharray: 0 100; }
 }
 .dial div {
   position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  font-size: 24cqw;
+  inset: 0;
+  display: grid;
+  align-content: center;
+  gap: 3cqw;
+  font-size: 30cqw;
   line-height: 1;
   font-weight: 570;
   letter-spacing: -0.06em;
 }
 .dial small {
+  color: #606862;
   letter-spacing: -0.025em;
   font-size: 9cqw;
   font-weight: 450;
@@ -696,7 +802,6 @@ details[open] p {
 .interpret p {
   color: #252525;
 }
-.interpret button,
 .report th small {
   font: 12px monospace;
   border: 1px solid #d5d5d5;
@@ -705,8 +810,26 @@ details[open] p {
   padding: 2px 4px;
   vertical-align: middle;
 }
-.interpret button:hover {
-  border-color: currentColor;
+.interpret strong {
+  font-weight: 650;
+  color: #17162b;
+}
+.aiSummary {
+  border: 1px solid transparent;
+  background:
+    linear-gradient(112deg, #f1edff, #f7f8ff 48%, #edfafa) padding-box,
+    linear-gradient(110deg, #c7b7fc, #c9d5ff, #ade5de) border-box;
+}
+.aiSummary h2 {
+  color: #5133ad;
+}
+.aiSummary h2 svg {
+  flex-shrink: 0;
+  fill: #b49afa;
+  animation: twinkle 1.8s ease-in-out 2;
+}
+@keyframes twinkle {
+  50% { transform: scale(1.13) rotate(-8deg); color: #117c93; }
 }
 .report table {
   border-collapse: collapse;
@@ -780,8 +903,8 @@ details[open] p {
     grid-template-columns: 1fr;
   }
   .guide {
-    gap: 32px;
-    padding: 44px 0 65px;
+    gap: 22px;
+    padding-block: 28px 36px;
   }
   .dial {
     width: min(100%, 180px);
@@ -789,9 +912,6 @@ details[open] p {
   }
 }
 @media (max-width: 680px) {
-  .guide {
-    margin-top: 40px;
-  }
   .report thead {
     position: absolute;
     clip-path: inset(100%);
@@ -921,6 +1041,7 @@ details[open] p {
   white-space: normal;
 }
 .domainFacts {
+  container-type: inline-size;
   margin: 34px 0 12px;
 }
 .domainFacts > p {
@@ -939,6 +1060,18 @@ details[open] p {
 .domainFacts section {
   padding: 20px;
   background: white;
+}
+@container (width < 724px) {
+  .domainFacts section:nth-child(3) {
+    grid-column: 1 / -1;
+  }
+}
+@container (484px <= width < 724px) {
+  .domainFacts section:nth-child(3) dl {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 40px;
+  }
 }
 .domainFacts h3 {
   margin: 0;
@@ -965,17 +1098,6 @@ details[open] p {
   font-weight: 500;
 }
 @media (max-width: 500px) {
-  .flow .pass {
-    animation-name: narrowFlow;
-  }
-  @keyframes narrowFlow {
-    from {
-      transform: translateX(-82%);
-    }
-    to {
-      transform: translateX(82%);
-    }
-  }
   .engine {
     font-size: 12px;
     grid-template-columns: 1.3fr 1fr 0.8fr;
