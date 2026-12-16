@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="https://ti.shubhamrawat.me"><strong>ti.shubhamrawat.me</strong></a> &nbsp;·&nbsp;
   <a href="#1-download">Download</a> &nbsp;·&nbsp;
   <a href="#2-environment-and-api-keys">API Keys</a> &nbsp;·&nbsp;
   <a href="#3-start-dev-server">Dev Server</a> &nbsp;·&nbsp;
