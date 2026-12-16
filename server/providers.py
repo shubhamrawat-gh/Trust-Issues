@@ -1,0 +1,220 @@
+"""Existing public reports only. Keys and response bodies stay server-side."""
+import asyncio
+import os
+import json
+import re
+from datetime import datetime,timezone
+import httpx
+VT="VirusTotal"
+
+def record(name, fact, signal="none", date=None, status="Report"):
+    return dict(name=name, fact=fact, signal=signal, date=date, status=status)
+
+def missing(name, status="No record"):
+    return record(name, {"No record":"No matching report", "Timeout":"No response in time",
+                         "Limited":"Provider quota reached","Unavailable":"Report unavailable"}[status],
+                  date=None, status=status)
+
+FOX="ThreatFox"
+GOOGLE="Safe Browsing"
+ABUSE="AbuseIPDB"
+BAZAAR="MalwareBazaar"
+INFO="IPinfo"
+OTX="AlienVault OTX"
+KEYS={OTX:"OTX_KEY",VT:"VIRUSTOTAL_API_KEY",FOX:"ABUSECH_AUTH_KEY",BAZAAR:"ABUSECH_AUTH_KEY",
+      GOOGLE:"GOOGLE_SAFE_BROWSING_API_KEY",ABUSE:"ABUSEIPDB_API_KEY",INFO:"IPINFO_TOKEN"}
+
+def routes():
+    return {kind:[name for name in names if os.getenv(KEYS[name])]
+            for kind,names in {"domains":[VT,FOX,GOOGLE,OTX],"files":[VT,BAZAAR,OTX],
+                               "ip_addresses":[VT,ABUSE,INFO,OTX]}.items()}
+
+def dated(name,fact,signal,stamp):
+    if isinstance(stamp,str):
+        stamp=datetime.fromisoformat(stamp.replace(" UTC","+00:00")).replace(tzinfo=timezone.utc).timestamp()
+    date=datetime.fromtimestamp(stamp,timezone.utc).date().isoformat() if stamp else None
+    item=record(name,fact,signal,date)
+    if stamp: item["timestamp"]=stamp
+    return item
+
+def report_details(a):
+    from collections import Counter
+
+    def day(key):
+        stamp=a.get(key)
+        if type(stamp) in (float,int) and 0 < stamp < 253402300799:
+            return datetime.fromtimestamp(stamp,timezone.utc).date().isoformat()
+
+    def label(v):
+        return v[:140] if isinstance(v,str) else None
+
+    def obj(v):
+        return v if isinstance(v,dict) else {}
+
+    engines=[]
+    for name,item in obj(a.get("last_analysis_results")).items():
+        if not isinstance(item,dict): continue
+        engines.append(dict(name=label(item.get("engine_name")) or name[:100],
+                            category=label(item.get("category")) or "unknown",
+                            verdict=label(item.get("result"))))
+    dns=a.get("last_dns_records")
+    types=Counter(row["type"] for row in (dns if isinstance(dns,list) else [])
+                  if isinstance(row,dict) and isinstance(row.get("type"),str)
+                  and re.fullmatch("[A-Z0-9]{1,16}",row["type"]))
+    cert=obj(a.get("last_https_certificate"))
+    validity=obj(cert.get("validity"))
+    issuer=obj(cert.get("issuer"))
+    stats={k:v for k,v in obj(a.get("last_analysis_stats")).items()
+           if k in ("malicious","suspicious","harmless","undetected","timeout","failure","type-unsupported","confirmed-timeout")
+           and type(v)==int and v>=0}
+    return dict(engines=engines,stats=stats,dns=dict(types),dnsDate=day("last_dns_records_date"),
+                registrar=label(a.get("registrar")),created=day("creation_date"),expires=day("expiration_date"),
+                issuer=label(issuer.get("O")) or label(issuer.get("CN")),certificateDate=day("last_https_certificate_date"),
+                validFrom=label(validity.get("not_before")),validUntil=label(validity.get("not_after")))
+
+async def otx_context(client,kind,value,key):
+    # OTX keeps domain and hostname matches in separate indexes. Do not sum them.
+    if kind=="domains":
+        indexes=["domain","hostname"]
+    elif kind=="files":
+        indexes=["file"]
+    else:
+        indexes=["IPv6" if ":" in value else "IPv4"]
+
+    async def read(index):
+        response=await client.get(
+            f"https://otx.alienvault.com/api/v1/indicators/{index}/{value}/general",
+            headers={"X-OTX-API-KEY":key})
+        data=response.raise_for_status().json()
+        if data["indicator"].lower()!=value: raise ValueError
+        count=data["pulse_info"]["count"]
+        if type(count)!=int or count<0: raise ValueError
+        return count
+
+    counts=await asyncio.gather(*(read(index) for index in indexes))
+    pulses=dict(zip(indexes,counts))
+    summary=" · ".join(f"{index} {count}" for index,count in pulses.items())
+    return dict(record(OTX,"Community pulse mentions · "+summary+". Context only.",status="Context"),
+                pulses=pulses)
+
+async def fetch(client,name,kind,value):
+    key=os.environ[KEYS[name]]
+    if name==OTX:
+        return await otx_context(client,kind,value,key)
+    if name==VT:
+        r=await client.get(f"https://www.virustotal.com/api/v3/{kind}/{value}",headers={"x-apikey":key})
+        if r.status_code==404 and r.json()["error"]["code"]=="NotFoundError":return missing(name)
+        a=r.raise_for_status().json()["data"]["attributes"]
+        m,s,h=(a["last_analysis_stats"][k] for k in ("malicious","suspicious","harmless"))
+        if any(type(v)!=int or v<0 for v in (m,s,h)):raise ValueError
+        signal="strong" if m>=3 else "caution" if m+s else "negative" if h>=5 else "none"
+        return dict(dated(name,f"{m} malicious · {s} suspicious · {h} harmless",signal,a.get("last_analysis_date")),
+                    details=report_details(a),counts={"malicious":m,"suspicious":s,"harmless":h})
+    if name==ABUSE:
+        r=await client.get("https://api.abuseipdb.com/api/v2/check",params={"ipAddress":value,"maxAgeInDays":30},headers={"Key":key})
+        a=r.raise_for_status().json()["data"]
+        n=a["abuseConfidenceScore"]
+        if type(n)!=int or not 0<=n<=100: raise ValueError
+        reports=a["totalReports"]
+        if type(reports)!=int or reports<0: raise ValueError
+        if not reports:return missing(name)
+        return dict(dated(name,f"Abuse confidence {n} · {reports} reports in 30 days",
+                          "strong" if n>=90 else "caution" if n else "none",a.get("lastReportedAt")),
+                    confidence=n)
+    if name==INFO:
+        r=await client.get("https://api.ipinfo.io/lite/"+value,headers={"Authorization":"Bearer "+key})
+        a=r.raise_for_status().json()
+        return " · ".join(str(a[k])[:90] for k in ("as_name","asn","country") if a.get(k))
+    if name==GOOGLE:
+        r=await client.get("https://safebrowsing.googleapis.com/v5/urls:search",
+            params={"urls":"https://"+value+"/","alt":"json"},headers={"X-Goog-Api-Key":key})
+        a=r.raise_for_status().json()
+        if not a.get("threats"):
+            if "cacheDuration" not in a:raise ValueError
+            return dict(missing(name),fact="No listing for the HTTPS homepage")
+        return dated(name,"Google Safe Browsing reports a possible threat on the HTTPS homepage.","strong",datetime.now(timezone.utc).timestamp())
+    if name==FOX:
+        r=await client.post("https://threatfox-api.abuse.ch/api/v1/",headers={"Auth-Key":key},
+            json={"query":"search_ioc","search_term":value,"exact_match":True})
+    else:
+        r=await client.post("https://mb-api.abuse.ch/api/v1/",headers={"Auth-Key":key},
+            data={"query":"get_info","hash":value})
+    a=r.raise_for_status().json()
+    if a["query_status"] in ("no_result","hash_not_found"):return missing(name)
+    if a["query_status"]!="ok":raise ValueError
+    for item in a["data"]:
+        if name==FOX and (item["ioc_type"]!="domain" or item["ioc"].lower()!=value):continue
+        if name==BAZAAR and item["sha256_hash"].lower()!=value:continue
+        return dated(name,"Exact malware-associated record","strong",item.get("last_seen") or item.get("first_seen"))
+    return missing(name)
+
+async def lookup(client,name,kind,value):
+    try:
+        async with asyncio.timeout(5):
+            return await fetch(client,name,kind,value)
+    except (TimeoutError,httpx.TimeoutException):
+        return missing(name,"Timeout")
+    except httpx.HTTPStatusError as exc:
+        return missing(name,"Limited" if exc.response.status_code==429 else "Unavailable")
+    except (httpx.HTTPError,ValueError,KeyError,TypeError,AttributeError,OSError,OverflowError):
+        return missing(name,"Unavailable")
+
+def evidence_for_ai(result):
+    # Never include the submitted value, arbitrary provider prose or registration data.
+    facts=[]
+    for row in result["rows"]:
+        fact={k:row[k] for k in ("ref","status","stale")}
+        fact["provider"]=row["name"]
+        fact["finding"]={"negative":"no malicious or suspicious verdicts",
+                         "strong":"warning","caution":"caution","none":"inconclusive"}[row["signal"]]
+        stats=row.get("details",{}).get("stats")
+        if stats: fact["engineCounts"]=stats
+        if "pulses" in row:
+            fact["communityMentions"]=row["pulses"]
+            fact["finding"]="context only, mentions are not verdicts and can overlap"
+        if "confidence" in row: fact["abuseConfidence"]=row["confidence"]
+        fact["drivesPriority"]=row["ref"] in result["drivers"]
+        facts.append(fact)
+    return facts
+
+async def explain(client,result):
+    facts=evidence_for_ai(result)
+    prompt=("Explain the supplied "+result["scope"]+" findings in 2 to 3 concrete sentences, 45 to 75 words. "
+            "Use digits and report counts as verdicts, e.g. malicious, suspicious, harmless, undetected. "
+            "Use the exact supplied counts only. Do not infer past activity or overall safety. "
+            "When counts are present, state the malicious and undetected counts, if supplied. "
+            "Explain actual gaps or disagreements. No record and undetected are inconclusive. "
+            "Only discuss old data or failures if present. No malicious votes is not a warning. "
+            "Cite each claim using separate source IDs in square brackets. Never invent facts. "
+            "Use [E1] format for citations. Do not use the words safe, safety, secure, clean or legitimate. No URLs, scores or filler. Data: "+json.dumps(facts))
+    for attempt in range(2):
+        r=await client.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent",
+            headers={"x-goog-api-key":os.environ["GEMINI_API_KEY"]}, timeout=12,
+            json={"contents":[{"parts":[{"text":prompt}]}],"generationConfig":{"temperature":0,"maxOutputTokens":2048,"thinkingConfig":{"thinkingLevel":"low"}}})
+        if attempt or r.status_code not in (502,503,504):
+            break
+        await asyncio.sleep(0.5)
+    candidate=r.raise_for_status().json()["candidates"][0]
+    if candidate.get("finishReason")!="STOP": return None
+    text="".join(part.get("text","") for part in candidate["content"]["parts"] if not part.get("thought")).strip()
+    return validate_explanation(text,facts)
+
+def validate_explanation(text,facts):
+    text=re.sub(r"\[E\d+(?:,\s*E\d+)+\]",lambda m:" ".join("["+ref+"]" for ref in re.findall(r"E\d+",m[0])),text)
+    refs=set(re.findall(r"\[(E\d+)\]",text))
+    if re.search(r"timeout|timed out",text,re.I) and not any(f.get("status")=="Timeout" for f in facts):
+        return None
+    if re.search(r"stale|outdated",text,re.I) and not any(f.get("stale") for f in facts):
+        return None
+    if not any(f.get("finding") in ("warning","caution") for f in facts):
+        if re.search(r"\b(?:indicates?|issued|raised|indicating|reported|shows?) (?:a |an )?(?:strong )?(?:warning|threat|danger)",text,re.I):
+            return None
+    if re.search(r"\b(?:safety|secure|trustworthy|legitimate|risk.free|no active threats|no threats exist)\b",text,re.I):
+        return None
+    stats=next((f["engineCounts"] for f in facts if "engineCounts" in f),{})
+    for number,category in re.findall(r"\b(\d+)\s+(malicious|suspicious|harmless|undetected)\b",text.lower()):
+        if category in stats and int(number)!=stats[category]:return None
+    if (len(text)>800 or re.search(r"[\[\]]",re.sub(r"\[E\d+\]","",text)) or not refs or not refs.issubset({r["ref"] for r in facts})
+            or re.search(r"https?:|www\.|\b(safe(?! browsing\b)|clean|compromised|guaranteed|click|visit|download)\b|[<>]",text,re.I)):
+        return None
+    return text
