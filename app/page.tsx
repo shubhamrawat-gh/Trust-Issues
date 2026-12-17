@@ -4,6 +4,11 @@ import { ArrowLeft, ArrowRight, Link2 } from "lucide-react";
 import Guide from "./Signal";
 import ScanGlobe from "./ScanGlobe";
 import Report, { type Result } from "./Report";
+import dynamic from "next/dynamic";
+import type { Tool } from "./Tools";
+import { identify, type Candidate } from "./indicators";
+
+const Tools = dynamic(() => import("./Tools"));
 
 // Animate the placeholder only. The input's value and accessible name remain stable.
 const hints = ["domain", "IP address", "URL", "file hash"];
@@ -64,7 +69,9 @@ function Scanning({ scan, back }: { scan: Scan; back: () => void }) {
       </button>
       <section className="scanStage" role="status">
         <ScanGlobe />
-        <h1 className={scan.target.length > 32 ? "digest" : undefined}>{scan.target}</h1>
+        <h1 className={scan.target.length > 32 ? "digest" : undefined}>
+          {scan.target}
+        </h1>
         <p>
           <span>Scanning for threats…</span>
           <time aria-hidden="true">{seconds}s</time>
@@ -76,25 +83,26 @@ function Scanning({ scan, back }: { scan: Scan; back: () => void }) {
 }
 
 export default function Page() {
+  const [tool, setTool] = useState<Tool | null>(null);
+  const [feeds, setFeeds] = useState(false);
   const [input, setInput] = useState("");
   const [focused, setFocused] = useState(false);
   const [routes, setRoutes] = useState<Record<string, string[]>>({});
-  const [hasAi, setHasAi] = useState(false);
   const [error, setError] = useState("");
   const [scan, setScan] = useState<Scan | null>(null);
   const busy = !!scan;
   const [result, setResult] = useState<Result | null>(null);
-  const hint = useHint(!focused && !input && !result && !busy);
+  const hint = useHint(!tool && !focused && !input && !result && !busy);
   const ref = useRef<HTMLInputElement>(null),
     seq = useRef(0);
   useEffect(() => {
     const controller = new AbortController();
     fetch("/api/config", { signal: controller.signal })
-      .then((response) => response.ok ? response.json() : null)
+      .then((response) => (response.ok ? response.json() : null))
       .then((config) => {
         if (config?.live) {
           setRoutes(config.routes);
-          setHasAi(config.ai);
+          setFeeds(!!config.feeds);
         }
       })
       .catch(() => {}); // Retry on submission if startup is slow.
@@ -102,6 +110,7 @@ export default function Page() {
   }, []);
 
   function reset() {
+    setTool(null);
     seq.current++;
     setScan(null);
 
@@ -109,12 +118,7 @@ export default function Page() {
     setError("");
     setResult(null);
   }
-  async function run(target: string) {
-    const kind = /^[a-f\d]{64}$/.test(target)
-      ? "files"
-      : target.includes(":") || /^[\d.]+$/.test(target)
-        ? "ip_addresses"
-        : "domains";
+  async function run({ value: target, kind }: Candidate) {
     const ticket = ++seq.current;
     setScan({
       target,
@@ -127,38 +131,42 @@ export default function Page() {
       let recipients = routes[kind];
       if (!recipients) {
         const config = await fetch("/api/config");
-        if (!config.ok) throw Error("Live checks unavailable. Refresh to retry.");
+        if (!config.ok)
+          throw Error("Live checks unavailable. Refresh to retry.");
         const data = await config.json();
         if (ticket !== seq.current) return;
         if (!data.live) throw Error("Live checks are unavailable.");
         setRoutes(data.routes);
-        setHasAi(data.ai);
+        setFeeds(!!data.feeds);
         recipients = data.routes[kind];
         setScan((s) => s && { ...s, providers: recipients ?? [] });
       }
-      if (!recipients?.length) throw Error("No providers available for this indicator.");
+      if (!recipients?.length)
+        throw Error("No providers available for this indicator.");
       const response = await fetch("/api/check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value: target, recipients, ai: true }),
+        body: JSON.stringify({ value: target, recipients }),
+        signal: AbortSignal.timeout(20000),
       });
       if (response.status === 429) {
         const wait = response.headers.get("Retry-After");
-        throw Error(wait
-          ? `Another check just started. Try again in ${wait} seconds.`
-          : "Daily check limit reached. Try again after midnight UTC.");
+        throw Error(
+          wait
+            ? `Another check just started. Try again in ${wait} seconds.`
+            : "Daily check limit reached. Try again after midnight UTC.",
+        );
       }
       if (!response.ok)
         throw Error(
           response.status === 400
-              ? "Only a public host or SHA-256 is eligible."
-              : "Check unavailable. Try again later.",
+            ? "Only a public host or SHA-256 is eligible."
+            : "Check unavailable. Try again later.",
         );
       const data = await response.json();
       if (ticket === seq.current) {
         setResult(data);
         window.scrollTo(0, 0);
-
       }
     } catch (e) {
       if (ticket === seq.current)
@@ -171,26 +179,12 @@ export default function Page() {
     if (busy) return;
     const v = input.trim();
     if (!v) return setError("Enter a URL, domain, IP address or SHA-256 hash.");
-    let target = v.toLowerCase();
-    if (/^https?:\/\//i.test(v)) {
-      try {
-        const url = new URL(v);
-        if (url.username || url.password) throw Error();
-        target = url.hostname.replace(/^\[|\]$/g, "");
-      } catch {
-        return setError("Use a valid HTTP or HTTPS link without credentials.");
-      }
-    } else if (
-      !/^[a-f0-9]{64}$/i.test(v) &&
-      !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(v) &&
-      !/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(v) &&
-      !(/^[a-f0-9:]+$/i.test(v) && v.includes(":"))
-    ) {
+    const item = identify(v);
+    if (!item)
       return setError(
-        "Enter one domain, IP, HTTP(S) URL or 64-character SHA-256 hash.",
+        "Use a public domain, IP, HTTP(S) link without credentials or SHA-256 hash.",
       );
-    }
-    return run(target);
+    return run(item);
   }
   return (
     <>
@@ -220,8 +214,16 @@ export default function Page() {
           </a>
         </div>
       </header>
-      <main className={result || scan ? "wrap" : undefined}>
-        {scan ? (
+      <main className={result || scan || tool ? "wrap" : undefined}>
+        {tool ? (
+          <Tools
+            key={tool}
+            mode={tool}
+            feeds={feeds}
+            routes={routes}
+            back={reset}
+          />
+        ) : scan ? (
           <Scanning scan={scan} back={reset} />
         ) : result ? (
           <Report
@@ -312,9 +314,23 @@ export default function Page() {
                     </p>
                   )}
                 </form>
+                <nav className="toolLinks" aria-label="Investigation tools">
+                  {(["Bulk check", "Extract IOCs"] as Tool[]).map((name) => (
+                    <button
+                      key={name}
+                      onClick={() => {
+                        reset();
+                        setTool(name);
+                        window.scrollTo(0, 0);
+                      }}
+                    >
+                      {name}
+                    </button>
+                  ))}
+                </nav>
               </article>
             </section>
-            <Guide routes={routes} hasAi={hasAi} />
+            <Guide routes={routes} feeds={feeds} />
           </>
         )}
       </main>

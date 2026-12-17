@@ -138,10 +138,10 @@ function Filter() {
 
 export default function Guide({
   routes,
-  hasAi,
+  feeds,
 }: {
   routes: Record<string, string[]>;
-  hasAi: boolean;
+  feeds: boolean;
 }) {
   const topics = [
     [
@@ -182,17 +182,16 @@ export default function Guide({
               {list && <small>{list.join("  ·  ") || "No providers available"}</small>}
             </details>
           ))}
-          {hasAi && (
+          {feeds && (
             <details>
               <summary>
-                AI explanations
+                Public threat feeds
                 <Plus size={18} />
               </summary>
               <p>
-                Gemini can explain a report using provider
-                names, verdict counts and report status. Your input stays out
-                of the AI request. TrustIssues calculates the score
-                separately.
+                Database checks compare exact hosts, IP addresses and file hashes against
+                ThreatFox, MalwareBazaar, URLhaus, IPsum and HaGeZi TIF Mini.
+                Feed coverage varies by indicator type. Missing records cannot establish safety.
               </p>
             </details>
           )}

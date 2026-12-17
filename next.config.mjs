@@ -6,7 +6,7 @@ export default (phase) => ({
   ...(phase === "phase-development-server"
     ? {
         async rewrites() {
-          return ["config", "check"].map((route) => ({
+          return ["config", "check", "batch"].map((route) => ({
             source: `/api/${route}`,
             destination: `http://127.0.0.1:8342/api/${route}`,
           }));
