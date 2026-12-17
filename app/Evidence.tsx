@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import { ScanTime } from "./Time";
 import { ChevronDown } from "lucide-react";
 
 type Engine = { name: string; category: string; verdict: string | null };
@@ -26,7 +27,13 @@ const order = [
 const rank = (e: Engine) =>
   order.includes(e.category) ? order.indexOf(e.category) : order.length;
 
-export default function Evidence({ data: d }: { data: EvidenceData }) {
+export default function Evidence({
+  data: d,
+  events = {},
+}: {
+  data: EvidenceData;
+  events?: Record<string, number>;
+}) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("");
   const engines = d.engines
@@ -36,29 +43,39 @@ export default function Evidence({ data: d }: { data: EvidenceData }) {
         e.name.toLowerCase().includes(query.trim().toLowerCase()),
     )
     .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
-  const groups = [
+  function moment(label: string, fallback: string | null) {
+    if (events[label] != null) return <ScanTime seconds={events[label]} />;
+    return fallback && /^\d{4}-\d{2}-\d{2}$/.test(fallback) ? fallback : null;
+  }
+  const groups: { title: string; items: [string, ReactNode][] }[] = [
     {
       title: "Registration",
       items: [
         ["Registrar", d.registrar],
-        ["Created", d.created],
-        ["Expires", d.expires],
+        ["Created", moment("Domain registered", d.created)],
+        ["Expires", moment("Domain expires", d.expires)],
       ],
     },
     {
       title: "HTTPS certificate",
       items: [
         ["Issuer", d.issuer],
-        ["Valid from", d.validFrom?.slice(0, 10)],
-        ["Valid until", d.validUntil?.slice(0, 10)],
-        ["Observed", d.certificateDate],
+        ["Valid from", moment("Certificate valid from", d.validFrom)],
+        ["Valid until", moment("Certificate valid until", d.validUntil)],
+        ["Observed", moment("Certificate observed", d.certificateDate)],
       ],
     },
     {
       title: "DNS records",
-      items: [...Object.entries(d.dns), ["Observed", d.dnsDate]],
+      items: [
+        ...Object.entries(d.dns),
+        ["Observed", moment("DNS observed", d.dnsDate)],
+      ],
     },
-  ].filter((group) => group.items.some(([, value]) => value != null));
+  ];
+  const available = groups.filter((group) =>
+    group.items.some(([, value]) => value != null),
+  );
   return (
     <>
       {d.engines.length > 0 && (
@@ -121,15 +138,15 @@ export default function Evidence({ data: d }: { data: EvidenceData }) {
           </div>
         </details>
       )}
-      {!!groups.length && (
+      {!!available.length && (
         <section className="domainFacts">
           <h2>Domain details</h2>
           <p>
-            From VirusTotal’s last observations. Dates are in UTC. These records
+            From VirusTotal’s last observations. Times are local. These records
             do not change the score.
           </p>
           <div>
-            {groups.map((g) => (
+            {available.map((g) => (
               <section key={g.title}>
                 <h3>{g.title}</h3>
                 <dl>

@@ -1,5 +1,6 @@
 import "@fontsource-variable/inter/index.css";
 import "./style.css";
+import "./tools.css";
 export const metadata = {
   title: "TrustIssues — Security checks",
   robots: "noindex,nofollow",

@@ -814,23 +814,6 @@ details[open] p {
   font-weight: 650;
   color: #17162b;
 }
-.aiSummary {
-  border: 1px solid transparent;
-  background:
-    linear-gradient(112deg, #f1edff, #f7f8ff 48%, #edfafa) padding-box,
-    linear-gradient(110deg, #c7b7fc, #c9d5ff, #ade5de) border-box;
-}
-.aiSummary h2 {
-  color: #5133ad;
-}
-.aiSummary h2 svg {
-  flex-shrink: 0;
-  fill: #b49afa;
-  animation: twinkle 1.8s ease-in-out 2;
-}
-@keyframes twinkle {
-  50% { transform: scale(1.13) rotate(-8deg); color: #117c93; }
-}
 .report table {
   border-collapse: collapse;
   width: 100%;
