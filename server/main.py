@@ -1,7 +1,10 @@
-import os, asyncio, ipaddress, re, time
+import os, asyncio, time
 from threading import Lock
 from dotenv import load_dotenv
-from . import providers
+from .indicators import target
+from . import providers, feeds
+from contextlib import asynccontextmanager
+from psycopg_pool import ConnectionPool
 from math import ceil
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -12,13 +15,33 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 
 load_dotenv(Path(__file__).resolve().parents[1]/".env",interpolate=False)
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 DB = os.getenv("DATABASE_URL")
 DAILY_LIMIT = int(os.getenv("DAILY_CHECK_LIMIT") or "40")
 if not 1 <= DAILY_LIMIT <= 200:
     raise ValueError("DAILY_CHECK_LIMIT must be between 1 and 200")
 MODE=os.getenv("ENABLE_LIVE","off")
 LIVE=MODE=="local" or (MODE=="yes" and bool(DB))
+FEEDS=bool(LIVE and DB and os.getenv("ENABLE_FEEDS")=="1")
+pool = None
+
+@asynccontextmanager
+async def lifespan(app):
+    global pool
+    if DB and LIVE:
+        pool = ConnectionPool(DB, min_size=1, max_size=3, max_waiting=8, timeout=3,
+                              kwargs={"connect_timeout":4,"prepare_threshold":None}, open=True)
+    task = asyncio.create_task(feeds.scheduler(DB)) if FEEDS else None
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+        if pool:
+            pool.close()
+            pool = None
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 RATINGS = [
     ("Critical","Very strong evidence of risk. Avoid interaction and contact your security team."),
     ("High","A significant warning was reported. Avoid interaction and verify through a trusted channel."),
@@ -45,7 +68,7 @@ def priority(row):
     if row["name"] == providers.ABUSE:
         confidence = row.get("confidence")
         return round(25 + 0.65 * confidence) if confidence else None
-    if row["name"] in (providers.FOX, providers.BAZAAR, providers.GOOGLE) and row["signal"] == "strong":
+    if row["name"] in (providers.FOX, providers.BAZAAR, providers.GOOGLE, feeds.FOX, feeds.MB) and row["signal"] == "strong":
         return 80
     return None
 
@@ -60,7 +83,8 @@ def rating(score):
 async def protect(request, call_next):
     if request.method == "POST":
         size = request.headers.get("content-length", "")
-        if not size.isdecimal() or len(size)>5 or int(size)>4096:
+        limit=130000 if request.url.path=="/api/batch" else 4096
+        if not size.isdecimal() or len(size)>6 or int(size)>limit:
             from starlette.responses import Response
             return Response(status_code=413)
     response = await call_next(request)
@@ -84,41 +108,35 @@ def assess(subject,scope,sources,now):
         row["priority"] = priority(row)
     # Providers can share feeds. Take the strongest result once.
     score = max((row["priority"] for row in rows if row["priority"] is not None), default=None)
-    if score == 10 and (any(not r["answered"] and r["name"]!=providers.OTX for r in rows) or any(
+    if score == 10 and (any((not r["answered"] and r["name"]!=providers.OTX and not r.get("feed"))
+                            or (r.get("match") and r["status"]=="Context") for r in rows) or any(
         row["stale"] and row["signal"] in ("strong","caution") for row in rows)):
         score = None
     rule = rating(score)
     band,action = RATINGS[rule-1]
     drivers = [row["ref"] for row in rows if score is not None and row["priority"] == score]
-    reasons=[f'{r["name"]} [{r["ref"]}] â€” {r["fact"]}' + (" (outside the freshness window)" if r["stale"] else "") for r in rows]
-    if any(row["priority"] == 10 for row in rows) and rule<=3: reasons.append("The reports disagree. A negative finding cannot cancel a warning")
+    findings = [r for r in rows if r["ref"] in drivers or r.get("match") or r["stale"]]
+    reasons = [f'{r["name"]} [{r["ref"]}] - {r["fact"].rstrip(".")}' +
+               (" (outside the scoring window)" if r["stale"] else "") for r in findings]
+    if not reasons:
+        reasons.append("No current finding supports a score" if answered else "No sources responded")
+    missing = [r["name"] for r in rows if not r["answered"]]
+    if missing and answered:
+        reasons.append("Unavailable sources include " + ", ".join(missing))
+    if any(row["priority"] == 10 for row in rows) and rule<=3:
+        reasons.append("Sources disagree. A lower rating cannot cancel a warning")
     return dict(subject=subject,scope=scope,rows=rows,answered=answered,rule=rule,band=band,
                 score=score,action=action,at=now.isoformat(),policy="0.2",drivers=drivers,
                 explanation=". ".join(reasons)+".")
 
 @app.get("/api/config")
 def config():
-    return dict(live=LIVE,routes=providers.routes(),ai=bool(os.getenv("GEMINI_API_KEY")),history=False)
-
-def target(value):
-    if re.fullmatch("[a-fA-F0-9]{64}",value): return "files",value.lower()
-    try:
-        ip=ipaddress.ip_address(value)
-    except ValueError:
-        if not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",value):
-            raise HTTPException(400)
-        if value.split(".")[-1] in {"example","invalid","internal","test","lan","local","localhost","home","corp","onion","arpa"}:
-            raise HTTPException(400)
-        return "domains",value
-    if not ip.is_global or ip.is_multicast or ip.is_reserved or "%" in value or str(ip)!=value:
-        raise HTTPException(400)
-    return "ip_addresses",str(ip)
+    return dict(live=LIVE,routes=providers.routes(),history=False,feeds=FEEDS)
 
 class Lookup(BaseModel):
     model_config=ConfigDict(extra="forbid")
     value:str=Field(min_length=1,max_length=253)
 
-    ai:bool=False
     recipients:list[str]=Field(max_length=4)
 
 lock=Lock()
@@ -136,7 +154,7 @@ def check_budget(calls, elapsed, interval):
 def reserve(names):
     global last_call, used, day
     if DB:
-        with psycopg.connect(DB, connect_timeout=5, prepare_threshold=None) as db:
+        with (pool.connection() if pool else psycopg.connect(DB, connect_timeout=5, prepare_threshold=None)) as db:
             db.execute("set local statement_timeout = '2s'")
             return reserve_in_db(db, names)
     with lock:
@@ -175,12 +193,49 @@ def reserve_in_db(db, names):
         raise HTTPException(503, "Quota unavailable")
     return use_vt
 
-@app.post("/api/check")
-async def live(data:Lookup,request:Request):
+def authorize(request):
     if not LIVE:raise HTTPException(403)
     if MODE=="local" and (request.client.host not in ("127.0.0.1","::1") or
         request.url.hostname not in ("127.0.0.1","localhost","::1")): raise HTTPException(403)
     if request.headers.get("sec-fetch-site","same-origin")!="same-origin":raise HTTPException(403)
+
+SCOPES={"domains":"Domain","files":"File hash","ip_addresses":"IP address"}
+
+class Batch(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    values:list[str]=Field(min_length=1,max_length=500)
+
+async def feed_rows(values):
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(feeds.lookup,pool,values),5)
+    except (psycopg.Error,TimeoutError):
+        raise HTTPException(503) from None
+
+last_batch = 0
+
+@app.post("/api/batch")
+async def batch(data:Batch,request:Request):
+    global last_batch
+    authorize(request)
+    if not FEEDS or not pool: raise HTTPException(503)
+    if any(len(v)>253 for v in data.values): raise HTTPException(400)
+    subjects={value:kind for kind,value in map(target,data.values)}
+    with lock:
+        if time.monotonic()-last_batch<2: raise HTTPException(429,headers={"Retry-After":"2"})
+        last_batch=time.monotonic()
+    rows=await feed_rows(list(subjects))
+    now=datetime.now(timezone.utc)
+    return [dict(assess(value,SCOPES[kind],rows[value],now),databaseOnly=True) for value,kind in subjects.items()]
+
+async def single_feed(value):
+    try:
+        return (await feed_rows([value]))[value]
+    except HTTPException:
+        return [dict(providers.missing("Threat feeds","Unavailable"),feed=True)]
+
+@app.post("/api/check")
+async def live(data:Lookup,request:Request):
+    authorize(request)
     kind,value=target(data.value)
     names=providers.routes()[kind]
     if not names or names!=data.recipients: raise HTTPException(400)
@@ -194,21 +249,20 @@ async def live(data:Lookup,request:Request):
                 return dict(providers.missing(name, "Limited"), fact="Skipped during the 16-second VirusTotal cooldown")
             return await providers.lookup(client, name, kind, value)
         checks = [lookup(name) for name in names]
+        if FEEDS:
+            checks.append(single_feed(value))
         if kind == "domains":
             checks.append(providers.favicon(client, value))
         items = await asyncio.gather(*checks)
         icon = items.pop() if kind == "domains" else None
         rows=[item for name,item in zip(names,items) if name!=providers.INFO]
-        result=assess(value,{"domains":"Domain","files":"File hash","ip_addresses":"IP address"}[kind],
+        if FEEDS:
+            rows.extend(items.pop())
+        result=assess(value,SCOPES[kind],
                       rows,datetime.now(timezone.utc))
         if providers.INFO in names:
             context=items[names.index(providers.INFO)]
             result["network"]=context if isinstance(context,str) and context else "Network details unavailable"
-        if data.ai and result["answered"] and os.getenv("GEMINI_API_KEY"):
-            try:
-                result["ai"]=await asyncio.wait_for(providers.explain(client,result),14)
-            except (httpx.HTTPError,KeyError,IndexError,ValueError,TypeError,AttributeError,TimeoutError):
-                result["ai"]=None
     if icon:
         result["favicon"] = icon
     return result

@@ -2,7 +2,6 @@
 import asyncio
 import base64
 import os
-import json
 import re
 from datetime import datetime,timezone
 import httpx
@@ -269,63 +268,3 @@ async def lookup(client,name,kind,value):
         return missing(name,"Limited" if exc.response.status_code==429 else "Unavailable")
     except (httpx.HTTPError,ValueError,KeyError,TypeError,AttributeError,OSError,OverflowError):
         return missing(name,"Unavailable")
-
-def evidence_for_ai(result):
-    # Never include the submitted value, arbitrary provider prose or registration data.
-    facts=[]
-    for row in result["rows"]:
-        fact={k:row[k] for k in ("ref","status","stale")}
-        fact["provider"]=row["name"]
-        fact["finding"]={"negative":"no malicious or suspicious verdicts",
-                         "strong":"warning","caution":"caution","none":"inconclusive"}[row["signal"]]
-        stats=row.get("details",{}).get("stats")
-        if stats: fact["engineCounts"]=stats
-        if "pulses" in row:
-            fact["communityMentions"]=row["pulses"]
-            fact["finding"]="context only, mentions are not verdicts and can overlap"
-        if "confidence" in row: fact["abuseConfidence"]=row["confidence"]
-        fact["drivesPriority"]=row["ref"] in result["drivers"]
-        facts.append(fact)
-    return facts
-
-async def explain(client,result):
-    facts=evidence_for_ai(result)
-    prompt=("Explain the supplied "+result["scope"]+" findings in 2 to 3 concrete sentences, 45 to 75 words. "
-            "Use digits and report counts as verdicts, e.g. malicious, suspicious, harmless, undetected. "
-            "Use the exact supplied counts only. Do not infer past activity or overall safety. "
-            "When counts are present, state the malicious and undetected counts, if supplied. "
-            "Explain actual gaps or disagreements. No record and undetected are inconclusive. "
-            "Only discuss old data or failures if present. No malicious votes is not a warning. "
-            "Name the relevant provider in each sentence. Cite each claim using separate source IDs in square brackets. Never invent facts. "
-            "Use [E1] format for citations. Do not use the words safe, safety, secure, clean or legitimate. No URLs, scores or filler. Data: "+json.dumps(facts))
-    for attempt in range(2):
-        r=await client.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent",
-            headers={"x-goog-api-key":os.environ["GEMINI_API_KEY"]}, timeout=12,
-            json={"contents":[{"parts":[{"text":prompt}]}],"generationConfig":{"temperature":0,"maxOutputTokens":2048,"thinkingConfig":{"thinkingLevel":"low"}}})
-        if attempt or r.status_code not in (502,503,504):
-            break
-        await asyncio.sleep(0.5)
-    candidate=r.raise_for_status().json()["candidates"][0]
-    if candidate.get("finishReason")!="STOP": return None
-    text="".join(part.get("text","") for part in candidate["content"]["parts"] if not part.get("thought")).strip()
-    return validate_explanation(text,facts)
-
-def validate_explanation(text,facts):
-    text=re.sub(r"\[E\d+(?:,\s*E\d+)+\]",lambda m:" ".join("["+ref+"]" for ref in re.findall(r"E\d+",m[0])),text)
-    refs=set(re.findall(r"\[(E\d+)\]",text))
-    if re.search(r"timeout|timed out",text,re.I) and not any(f.get("status")=="Timeout" for f in facts):
-        return None
-    if re.search(r"stale|outdated",text,re.I) and not any(f.get("stale") for f in facts):
-        return None
-    if not any(f.get("finding") in ("warning","caution") for f in facts):
-        if re.search(r"\b(?:indicates?|issued|raised|indicating|reported|shows?) (?:a |an )?(?:strong )?(?:warning|threat|danger)",text,re.I):
-            return None
-    if re.search(r"\b(?:safety|secure|trustworthy|legitimate|risk.free|no active threats|no threats exist)\b",text,re.I):
-        return None
-    stats=next((f["engineCounts"] for f in facts if "engineCounts" in f),{})
-    for number,category in re.findall(r"\b(\d+)\s+(malicious|suspicious|harmless|undetected)\b",text.lower()):
-        if category in stats and int(number)!=stats[category]:return None
-    if (len(text)>800 or re.search(r"[\[\]]",re.sub(r"\[E\d+\]","",text)) or not refs or not refs.issubset({r["ref"] for r in facts})
-            or re.search(r"https?:|www\.|\b(safe(?! browsing\b)|clean|compromised|guaranteed|click|visit|download)\b|[<>]",text,re.I)):
-        return None
-    return text

@@ -5,7 +5,7 @@ from .providers import record, missing
 from datetime import datetime, timezone, timedelta
 
 def test_live_only():
-    assert set(config()) == {"live", "routes", "ai", "history"}
+    assert set(config()) == {"live", "routes", "history", "feeds"}
     assert isinstance(config()["history"], bool)
     assert not any(route.path.startswith("/api/example") for route in app.routes)
 
@@ -62,12 +62,10 @@ def test_freshness():
     assert assess("","",[item],now)["score"]==10
     assert assess("","",[item],now+timedelta(seconds=1))["score"] is None
 
-def test_combined_citations():
-    from .providers import validate_explanation
-    facts=[{"ref":"E1"},{"ref":"E2"}]
-    assert validate_explanation("Reports [E1, E2]",facts)=="Reports [E1] [E2]"
-    for bad in ("Timeout [E1]", "Stale [E2]", "Missing","Claim [E1, E9]","Claim [E1] [other]","Safe [E1]"):
-        assert validate_explanation(bad,facts) is None
+def test_evidence_summary():
+    result = evaluate(vt(12), missing("ThreatFox","Timeout"))
+    assert "[E1]" in result["explanation"] and "ThreatFox" in result["explanation"]
+    assert "ai" not in result
 
 def test_otx_context_does_not_affect_score():
     context=record("AlienVault OTX","",status="Context")

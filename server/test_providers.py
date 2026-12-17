@@ -49,29 +49,13 @@ def test_context_and_privacy():
     details=p.report_details(attrs)
     assert len(details["engines"])==1 and details["dns"]=={"A":2}
     assert "whois" not in details
-    row=dict(p.record(p.VT,"private","negative"),ref="E1",stale=False,details=details)
-    facts=p.evidence_for_ai({"subject":"private","rows":[row],"drivers":["E1"]})
-    assert "private" not in str(facts)
-    assert facts[0]["engineCounts"]["undetected"]==32
-    assert p.validate_explanation("The report indicates a warning [E1].",facts) is None
-    assert p.validate_explanation("3 malicious votes [E1].",facts) is None
-    assert p.validate_explanation("0 malicious votes [E1].",facts)
+    assert details["stats"]["undetected"]==32
     assert p.report_details({"last_https_certificate":None,"last_dns_records":None})["engines"]==[]
-    assert p.validate_explanation("Baseline safety [E1].",facts) is None
-    assert p.validate_explanation("Safe Browsing found no record [E1].",facts)
 
-def test_gemini_transient_retry(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY","test")
-    calls=[]
-    def handler(request):
-        calls.append(request)
-        if len(calls)==1: return httpx.Response(503)
-        return httpx.Response(200,json={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"No record [E1]."}]}}]})
-    async def check():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            return await p.explain(client,dict(scope="Domain",drivers=[],rows=[dict(p.missing(p.FOX),ref="E1",stale=False)]))
-    assert asyncio.run(check())=="No record [E1]."
-    assert len(calls)==2
+def test_model_requests_disabled():
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        main.Lookup(value="example.org", recipients=[p.VT], ai=True)
 
 @pytest.mark.parametrize("kind,value,indexes",[
     ("domains","www.example.org",{"hostname","domain"}),
