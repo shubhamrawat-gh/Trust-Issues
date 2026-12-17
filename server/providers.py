@@ -52,9 +52,68 @@ def routes():
             for kind,names in {"domains":[VT,FOX,GOOGLE,OTX],"files":[VT,BAZAAR,OTX],
                                "ip_addresses":[VT,ABUSE,INFO,OTX]}.items()}
 
-def dated(name,fact,signal,stamp):
+def instant(stamp):
     if isinstance(stamp,str):
-        stamp=datetime.fromisoformat(stamp.replace(" UTC","+00:00")).replace(tzinfo=timezone.utc).timestamp()
+        stamp=stamp.strip()
+        if re.fullmatch(r"\d{10}|\d{13}",stamp):
+            stamp=int(stamp)
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+            # Calendar-only metadata has no reliable local time of day.
+            return None
+        else:
+            try:
+                dt=datetime.fromisoformat(stamp.replace(" UTC","+00:00"))
+                stamp=(dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+            except (ValueError, OverflowError, OSError):
+                return None
+    if type(stamp) in (int,float) and 1_000_000_000_000 <= stamp < 10_000_000_000_000:
+        return stamp/1000
+    if type(stamp) in (int,float) and 0 < stamp < 253402300799:
+        return stamp
+
+def label(value):
+    if isinstance(value,str) and value.strip().lower() not in ("", "n/a", "unknown", "none", "null"):
+        return " ".join(value.split())[:140]
+
+def clean_fields(fields):
+    return {k:label(v) for k,v in fields.items() if label(v)}
+
+def enrich(row, data, events, fields):
+    row["events"]={}
+    for title, key in events.items():
+        raw=data.get(key)
+        stamp=instant(raw)
+        if stamp is not None:
+            row["events"][title]=stamp
+            if isinstance(raw,(float,int)) or (isinstance(raw,str) and raw.isdecimal()):
+                row.setdefault("originalEpochs",{})[title]=str(raw)
+    row["classification"]=clean_fields(fields)
+    return row
+
+def tags(values):
+    if isinstance(values,list):
+        return ", ".join(label(v) for v in values[:10] if label(v))
+
+def vt_fields(data, kind):
+    fields={"Tags":tags(data.get("tags"))}
+    if kind=="files":
+        info=data.get("popular_threat_classification")
+        if isinstance(info,dict):
+            fields["Label"]=info.get("suggested_threat_label")
+            for key,title in [("popular_threat_category","Category"),("popular_threat_name","Family")]:
+                group=info.get(key)
+                if isinstance(group,list):
+                    fields[title]=tags([x.get("value") for x in group[:3] if isinstance(x,dict)])
+        fields["File type"]=data.get("type_description")
+        fields["File name"]=data.get("meaningful_name")
+        if type(data.get("size"))==int and data["size"]>=0:
+            fields["Size"]=f"{data['size']:,} bytes"
+    elif isinstance(data.get("categories"),dict):
+        fields["Categories"]=tags(list(dict.fromkeys(v for v in data["categories"].values() if isinstance(v,str))))
+    return fields
+
+def dated(name,fact,signal,stamp):
+    stamp=instant(stamp)
     date=datetime.fromtimestamp(stamp,timezone.utc).date().isoformat() if stamp else None
     item=record(name,fact,signal,date)
     if stamp: item["timestamp"]=stamp
@@ -64,9 +123,15 @@ def report_details(a):
     from collections import Counter
 
     def day(key):
-        stamp=a.get(key)
-        if type(stamp) in (float,int) and 0 < stamp < 253402300799:
+        stamp=instant(a.get(key))
+        if stamp is not None:
             return datetime.fromtimestamp(stamp,timezone.utc).date().isoformat()
+        value=a.get(key)
+        if isinstance(value,str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}",value):
+            try:
+                return datetime.fromisoformat(value).date().isoformat()
+            except ValueError:
+                return None
 
     def label(v):
         return v[:140] if isinstance(v,str) else None
@@ -131,8 +196,24 @@ async def fetch(client,name,kind,value):
         m,s,h=(a["last_analysis_stats"][k] for k in ("malicious","suspicious","harmless"))
         if any(type(v)!=int or v<0 for v in (m,s,h)):raise ValueError
         signal="strong" if m>=3 else "caution" if m+s else "negative" if h>=5 else "none"
-        return dict(dated(name,f"{m} malicious · {s} suspicious · {h} harmless",signal,a.get("last_analysis_date")),
+        row = dict(dated(name,f"{m} malicious · {s} suspicious · {h} harmless",signal,a.get("last_analysis_date")),
                     details=report_details(a),counts={"malicious":m,"suspicious":s,"harmless":h})
+        events = {
+            "First seen":"first_seen_date", "Last seen":"last_seen_date",
+            "First submission":"first_submission_date", "Last submission":"last_submission_date",
+            "Latest analysis":"last_analysis_date", "Record updated":"last_modification_date",
+            "DNS observed":"last_dns_records_date", "WHOIS updated":"whois_date",
+            "Certificate observed":"last_https_certificate_date",
+            "Certificate valid from":"validFrom", "Certificate valid until":"validUntil",
+        }
+        if kind == "domains":
+            events.update({"Domain registered":"creation_date","Domain expires":"expiration_date"})
+        elif kind == "files":
+            events["File creation metadata"]="creation_date"
+            # A file creation date is not a domain registration.
+            row["details"]["created"]=None
+        return enrich(row,{**a, "validFrom":row["details"]["validFrom"],
+                            "validUntil":row["details"]["validUntil"]},events,vt_fields(a,kind))
     if name==ABUSE:
         r=await client.get("https://api.abuseipdb.com/api/v2/check",params={"ipAddress":value,"maxAgeInDays":30},headers={"Key":key})
         a=r.raise_for_status().json()["data"]
@@ -141,9 +222,10 @@ async def fetch(client,name,kind,value):
         reports=a["totalReports"]
         if type(reports)!=int or reports<0: raise ValueError
         if not reports:return missing(name)
-        return dict(dated(name,f"Abuse confidence {n} · {reports} reports in 30 days",
+        row = dict(dated(name,f"Abuse confidence {n} · {reports} reports in 30 days",
                           "strong" if n>=90 else "caution" if n else "none",a.get("lastReportedAt")),
-                    confidence=n)
+                          confidence=n)
+        return enrich(row,a,{"Last reported":"lastReportedAt"},{})
     if name==INFO:
         r=await client.get("https://api.ipinfo.io/lite/"+value,headers={"Authorization":"Bearer "+key})
         a=r.raise_for_status().json()
@@ -168,7 +250,13 @@ async def fetch(client,name,kind,value):
     for item in a["data"]:
         if name==FOX and (item["ioc_type"]!="domain" or item["ioc"].lower()!=value):continue
         if name==BAZAAR and item["sha256_hash"].lower()!=value:continue
-        return dated(name,"Exact malware-associated record","strong",item.get("last_seen") or item.get("first_seen"))
+        row=dated(name,"Exact malware-associated record","strong",item.get("last_seen") or item.get("first_seen"))
+        size=item.get("file_size")
+        return enrich(row,item,{"First seen":"first_seen","Last seen":"last_seen"},
+                      {"Family":item.get("malware_printable") or item.get("signature"),
+                       "Threat":item.get("threat_type_desc"),"Tags":tags(item.get("tags")),
+                       "File type":item.get("file_type"),"File name":item.get("file_name"),
+                       "Size":f"{size:,} bytes" if type(size)==int and size>=0 else None})
     return missing(name)
 
 async def lookup(client,name,kind,value):
