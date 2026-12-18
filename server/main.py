@@ -2,7 +2,7 @@ import os, asyncio, time
 from threading import Lock
 from dotenv import load_dotenv
 from .indicators import target
-from . import providers, feeds
+from . import providers, feeds, dashboard
 from contextlib import asynccontextmanager
 from psycopg_pool import ConnectionPool
 from math import ceil
@@ -92,6 +92,30 @@ async def protect(request, call_next):
                              "X-Content-Type-Options":"nosniff","Content-Security-Policy":
                              "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"})
     return response
+
+def tally(verdicts):
+    valid = {source: value for source, value in verdicts.items() if type(value) is bool}
+    positive = sum(valid.values())
+    label = ("Safe", "Low", "Moderate", "Severe")[positive] if len(valid) == 3 else "Unknown"
+    return dict(vote=label, voters=valid, positive=positive,
+                quarantine=label in ("Unknown", "Severe"))
+
+
+def report_votes(rows):
+    votes = {}
+    for row in rows:
+        if row["status"] != "Report" or row["stale"]:
+            continue
+        name = row["name"].removesuffix(" feed")
+        signal = row["signal"]
+        if name == providers.VT and signal in ("negative","strong"):
+            votes[name] = signal == "strong"
+        elif name in (providers.FOX, providers.BAZAAR) and signal == "strong":
+            votes[name] = True
+        elif name == providers.GOOGLE and row.get("homepageMalware") is True:
+            votes[name] = True
+    return tally(votes)
+
 
 def assess(subject,scope,sources,now):
     rows=[]
@@ -260,11 +284,45 @@ async def live(data:Lookup,request:Request):
             rows.extend(items.pop())
         result=assess(value,SCOPES[kind],
                       rows,datetime.now(timezone.utc))
+        result["voting"] = report_votes(result["rows"])
         if providers.INFO in names:
             context=items[names.index(providers.INFO)]
             result["network"]=context if isinstance(context,str) and context else "Network details unavailable"
     if icon:
         result["favicon"] = icon
     return result
+
+def local_dashboard():
+    if MODE != "local":
+        raise HTTPException(404)
+    if not FEEDS or not pool:
+        raise HTTPException(503)
+    return pool
+
+
+@app.get("/api/dashboard")
+def dashboard_overview(span: int = 7):
+    if span not in (3,7):
+        raise HTTPException(422)
+    return dashboard.read(local_dashboard(), span=span)
+
+
+@app.post("/api/records")
+def dashboard_records(filters: dashboard.Filter):
+    return dashboard.read(local_dashboard(), filters)
+
+
+@app.get("/dashboard/ioc checker")
+@app.get("/dashboard/ioc-checker")
+def checker_page():
+    from fastapi.responses import FileResponse
+    return FileResponse(Path(__file__).resolve().parents[1]/"out/index.html")
+
+
+@app.get("/dashboard")
+def dashboard_page():
+    from fastapi.responses import FileResponse
+    return FileResponse(Path(__file__).resolve().parents[1]/"out/dashboard.html")
+
 
 app.mount("/",StaticFiles(directory=Path(__file__).resolve().parents[1]/"out",html=True,check_dir=False))

@@ -1,4 +1,6 @@
 import asyncio
+import io
+import zipfile
 import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, Mock
@@ -7,7 +9,81 @@ import httpx
 import psycopg
 import pytest
 
-from . import feeds, main, providers
+from . import feeds, main, providers, dashboard
+
+
+def test_feed_health_boundaries():
+    now = datetime.now(timezone.utc)
+    logs = {feeds.CIP: (now-timedelta(hours=48), True, 20),
+            feeds.IPS: (now, False, 10), feeds.FOX: (now, True, 12)}
+    status = {row["name"]: row["state"] for row in dashboard.health(logs, now)}
+    assert status[feeds.CIP] == status[feeds.HAUS] == "Unavailable"
+    assert status[feeds.IPS] == "Retrying"
+    assert status[feeds.FOX] == "Current"
+
+
+def test_dashboard_local_only(monkeypatch):
+    monkeypatch.setattr(main, "MODE", "yes")
+    with pytest.raises(main.HTTPException) as exc:
+        main.dashboard_overview()
+    assert exc.value.status_code == 404
+    monkeypatch.setattr(main, "MODE", "local")
+    monkeypatch.setattr(main, "FEEDS", False)
+    with pytest.raises(main.HTTPException) as exc:
+        main.dashboard_records(dashboard.Filter())
+    assert exc.value.status_code == 503
+
+
+def test_dashboard_filter_boundaries():
+    listing = dict(field="country",value="XX",start="2026-01-01",end="2026-02-01")
+    with pytest.raises(main.HTTPException):
+        dashboard.records(Mock(), dashboard.Filter(listing=listing))
+    with pytest.raises(ValueError):
+        dashboard.Filter(listing={**listing, "field":"unknown"})
+    with pytest.raises(ValueError):
+        dashboard.Filter(kind="anything")
+    with pytest.raises(ValueError):
+        dashboard.Filter(page=-1)
+    with pytest.raises(main.HTTPException):
+        dashboard.records(Mock(), dashboard.Filter(source="unknown"))
+
+
+def test_calendar_and_recent_bounds():
+    now = datetime(2026,2,5,12,30,tzinfo=timezone.utc)
+    assert dashboard.bounds(dashboard.Filter(),now)==(now-timedelta(days=1),now)
+    start,end = dashboard.bounds(dashboard.Filter(day="2026-02-01"),now)
+    assert start.isoformat()=="2026-02-01T00:00:00+00:00"
+    assert end-start == timedelta(days=1)
+    assert dashboard.bounds(dashboard.Filter(window="7d"),now)[0].date()==now.date()-timedelta(days=6)
+    with pytest.raises(main.HTTPException):
+        dashboard.bounds(dashboard.Filter(day="2026-01-29"),now)
+    with pytest.raises(main.HTTPException):
+        dashboard.bounds(dashboard.Filter(day="2026-02-06"),now)
+    with pytest.raises(ValueError):
+        dashboard.Filter(severity="invented")
+
+
+def test_criminal_ip_window():
+    today = datetime(2026, 2, 2, tzinfo=timezone.utc)
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w") as archive:
+        for offset in range(30):
+            day = (today - timedelta(days=offset)).date()
+            prefix = "2026-01/" if day.month == 1 else ""
+            archive.writestr(f"C2-Daily-Feed-main/{prefix}{day}.csv",
+                "IP,Target C2,OpenPorts,Score(Inbound/Outbound),Country,Scan Time\n" +
+                f'8.8.8.8,test{offset},"[1,2]",{"Critical/Low" if offset else "Unknown"},xx,{day} 00:00:00\n' * 50)
+    records = feeds.criminal_ip(body.getvalue(), today.date())
+    assert len(records.listings) == 30
+    assert records.listings["2026-02-01","8.8.8.8"][2:4] == ("Critical","Low")
+    assert records.listings["2026-02-02","8.8.8.8"] == ("XX", "test0", None, None, "2026-02-02 00:00:00")
+    row, = records
+    assert row[3] == "test0" and row[-2:] == (None, None)
+    match = feeds.evidence(feeds.CIP, today, today, row[2:])
+    assert match["status"] == "Context" and match["match"]
+    assert feeds.evidence(feeds.CIP, today, today-timedelta(days=2), row[2:])["status"] == "Unavailable"
+    with pytest.raises(ValueError):
+        feeds.criminal_ip(body.getvalue(), today.date()+timedelta(days=2))
 
 
 def test_threatfox_scope_and_deduplication():
@@ -86,3 +162,85 @@ def test_classification_no_guess():
                "size":1234,"tags":["windows"]}
     assert providers.vt_fields(details,"files")["Category"] == "trojan"
     assert "Family" not in providers.vt_fields(details,"files")
+
+
+def test_assessment_reasons_do_not_convert_confidence():
+    context = dict(source=feeds.HAUS, assessment="Context only",confidence=100)
+    assert "no severity" in dashboard.explain(context)
+    hash_row = dict(source=feeds.MB, assessment="High", kind="files",confidence=None)
+    assert "SHA-256" in dashboard.explain(hash_row)
+    assert "historical" in dashboard.explain(dict(hash_row,assessment="Unknown",fresh=False))
+    assert "absent" in dashboard.explain(dict(hash_row,assessment="Unknown",fresh=True,matches=[]))
+    ip = dict(source=feeds.CIP, assessment="High", inbound="Low", outbound="Dangerous")
+    assert "outbound traffic Dangerous" in dashboard.explain(ip)
+
+
+def test_seven_day_limit_and_filter_validation():
+    now = datetime.now(timezone.utc).date()
+    with pytest.raises(main.HTTPException):
+        dashboard.records(Mock(), dashboard.Filter(listing=dict(
+            field="repeat",start=now-timedelta(days=7), end=now)))
+    with pytest.raises(main.HTTPException):
+        main.dashboard_overview(span=30)
+    with pytest.raises(ValueError):
+        dashboard.Filter(window="30d")
+
+
+def test_retired_hash_has_reason():
+    cursor = MagicMock()
+    cursor.__iter__.side_effect = [iter([dict(source=feeds.MB,updated=datetime.now(timezone.utc))]),iter([])]
+    cursor.fetchall.return_value=[dict(source=feeds.MB,indicator="a"*64,assessment="Unknown",
+                                      first_seen=datetime.now(timezone.utc),last_seen=None,
+                                      published=None,event_at=datetime.now(timezone.utc))]
+    row = dashboard.records(cursor,dashboard.Filter(severity="Unknown"))["rows"][0]
+    assert row["matches"]==[] and "absent" in row["reason"]
+    assert "quarantine" not in row and "vote" not in row
+
+
+@pytest.mark.parametrize("n,label",list(enumerate(("Safe","Low","Moderate","Severe"))))
+def test_vote_boundaries(n,label):
+    votes = main.tally({str(i): i<n for i in range(3)})
+    assert votes["vote"] == label and votes["positive"] == n
+    assert votes["quarantine"] == (n == 3)
+
+
+def test_partial_votes_abstain():
+    for n in range(3):
+        result = main.tally({**{str(i):True for i in range(n)}, "missing":None})
+        assert result["vote"] == "Unknown" and result["quarantine"]
+        assert len(result["voters"]) == result["positive"] == n
+
+
+def test_report_votes_deduplicate_and_abstain():
+    def report(name, **kwargs):
+        return dict(dict(name=name, signal="strong", status="Report", stale=False), **kwargs)
+    rows = [report(providers.FOX), report(feeds.FOX), report(providers.ABUSE),
+            report(providers.GOOGLE), report(providers.VT, stale=True),
+            report(providers.OTX, status="Context")]
+    assert main.report_votes(rows)["voters"] == {providers.FOX:True}
+    rows.extend([report(providers.VT), report(providers.GOOGLE, homepageMalware=True)])
+    assert main.report_votes(rows)["vote"] == "Severe"
+    rows[-2]["signal"] = "negative"
+    assert main.report_votes(rows)["vote"] == "Moderate"
+
+
+def test_single_check_includes_vote_without_extra_calls(monkeypatch):
+    monkeypatch.setattr(main,"LIVE",True)
+    monkeypatch.setattr(main,"MODE","yes")
+    monkeypatch.setattr(main,"FEEDS",False)
+    monkeypatch.setattr(main,"reserve",lambda names: True)
+    monkeypatch.setattr(providers,"routes",lambda:{"files":[providers.BAZAAR]})
+    calls = []
+    async def lookup(client, name, kind, value):
+        calls.append(name)
+        return providers.dated(name,"Test match","strong",datetime.now(timezone.utc).timestamp())
+    monkeypatch.setattr(providers,"lookup",lookup)
+    async def check():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                     base_url="http://localhost") as client:
+            response = await client.post("/api/check",json={"value":"a"*64,"recipients":[providers.BAZAAR]})
+            assert response.status_code == 200
+            assert response.json()["voting"] == dict(vote="Unknown",positive=1,
+                voters={providers.BAZAAR:True},quarantine=True)
+    asyncio.run(check())
+    assert calls == [providers.BAZAAR]

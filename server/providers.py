@@ -236,7 +236,11 @@ async def fetch(client,name,kind,value):
         if not a.get("threats"):
             if "cacheDuration" not in a:raise ValueError
             return dict(missing(name),fact="No listing for the HTTPS homepage")
-        return dated(name,"Google Safe Browsing reports a possible threat on the HTTPS homepage.","strong",datetime.now(timezone.utc).timestamp())
+        exact = any(isinstance(t,dict) and t.get("url") == "https://"+value+"/"
+                    and isinstance(t.get("threatTypes"),list) and "MALWARE" in t["threatTypes"]
+                    for t in a["threats"])
+        return dict(dated(name,"Google Safe Browsing reports a possible threat on the HTTPS homepage.",
+                          "strong",datetime.now(timezone.utc).timestamp()), homepageMalware=exact)
     if name==FOX:
         r=await client.post("https://threatfox-api.abuse.ch/api/v1/",headers={"Auth-Key":key},
             json={"query":"search_ioc","search_term":value,"exact_match":True})

@@ -5,6 +5,8 @@ import io
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
+import zipfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -20,12 +22,15 @@ IPS = "IPsum"
 MB = "MalwareBazaar feed"
 HAUS = "URLhaus"
 TIF = "HaGeZi TIF Mini"
-HOURS = {FOX: 6, MB: 6, HAUS: 6, IPS: 24, TIF: 24}
-SOURCES = {"files": (FOX, MB), "ip_addresses": (IPS,), "domains": (FOX, HAUS, TIF)}
+CIP = "Criminal IP C2 Daily"
+HOURS = {FOX: 6, MB: 6, HAUS: 6, IPS: 24, TIF: 24, CIP: 24}
+SOURCES = {"files": (FOX, MB), "ip_addresses": (IPS, CIP), "domains": (FOX, HAUS, TIF)}
 CONTEXT = {IPS: "Present in three or more IPsum lists",
+           CIP: "Exact IP in Criminal IP's 30-day C2 sample",
            HAUS: "Host associated with a malware URL in the URLhaus host list",
            TIF: "Exact domain in the HaGeZi threat list"}
 URLS = {FOX: "https://threatfox-api.abuse.ch/api/v1/",
+        CIP: "https://codeload.github.com/criminalip/C2-Daily-Feed/zip/refs/heads/main",
         MB: "https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv",
         HAUS: "https://urlhaus-api.abuse.ch/v2/files/exports/{key}/hostfile.txt",
         TIF: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt",
@@ -52,7 +57,62 @@ def flat_records(source, body):
         yield dict(ioc=parts[-1], ioc_type="ip" if source == IPS else "domain")
 
 
+class DailyRows(list):
+    def __init__(self, records, listings):
+        super().__init__(records)
+        self.listings = listings
+
+
+def criminal_ip(body, today):
+    # GitHub moves earlier releases into monthly directories. Never extract files.
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(body))
+    except zipfile.BadZipFile as error:
+        raise ValueError("Invalid daily archive") from error
+    rows = {}
+    listings = {}
+    with archive:
+        files = {}
+        for item in archive.infolist():
+            match = re.fullmatch(r"C2-Daily-Feed-main/(?:[0-9-]+/)?(\d{4}-\d{2}-\d{2})\.csv", item.filename)
+            if match:
+                day = match[1]
+                if day in files:
+                    raise ValueError("Duplicate daily file")
+                files[day] = item
+        end = today if today.isoformat() in files else today - timedelta(days=1)
+        for offset in reversed(range(30)):
+            day = (end - timedelta(days=offset)).isoformat()
+            item = files.get(day)
+            if not item or item.file_size > 256_000:
+                raise ValueError("Incomplete daily archive")
+            with archive.open(item) as stream:
+                data = csv.reader(io.TextIOWrapper(stream, encoding="utf-8-sig"), strict=True)
+                if next(data, []) != ["IP","Target C2","OpenPorts","Score(Inbound/Outbound)","Country","Scan Time"]:
+                    raise ValueError("Unexpected daily header")
+                count = 0
+                for address, tag, _, scores, country, scan in data:
+                    kind, value = target(address.strip())
+                    if kind != "ip_addresses":
+                        raise ValueError("Expected a public IP")
+                    # Publisher does not specify a time zone. Keep the printed time verbatim.
+                    datetime.strptime(scan, "%Y-%m-%d %H:%M:%S")
+                    country = country.strip().upper()
+                    pair = scores.split("/")
+                    inbound, outbound = map(providers.label, pair) if len(pair) == 2 else (None, None)
+                    listings[day,value] = (country if re.fullmatch("[A-Z]{2}",country) else None,
+                                           providers.label(tag), inbound, outbound, scan)
+                    rows[value] = (value, kind, f"Listed {day}, scan {scan} (zone unspecified)",
+                                   providers.label(tag), None, None, None)
+                    count += 1
+                if count < 50:
+                    raise ValueError("Partial daily file")
+    return DailyRows(rows.values(), listings)
+
+
 def parse(source, body):
+    if source == CIP:
+        return criminal_ip(body, datetime.now(timezone.utc).date())
     if source == FOX:
         payload = json.loads(body)
         if payload.get("query_status") != "ok" or not isinstance(payload.get("data"), list):
@@ -113,6 +173,12 @@ def replace_snapshot(db, source, rows):
         if size + len(rows)*900 > 350_000_000:
             raise ValueError("Storage guard")
         cursor.execute("set local statement_timeout = '45s'")
+        if source == CIP and cursor.execute("select to_regclass('classroom.c2_listings')").fetchone()[0]:
+            cursor.execute("delete from classroom.c2_listings")
+            with cursor.copy("""copy classroom.c2_listings
+                    (published,indicator,country,tag,inbound,outbound,scan_time) from stdin""") as stream:
+                for key, facts in rows.listings.items():
+                    stream.write_row((*key, *facts))
         cursor.execute("""create temporary table incoming (
             value text, kind text, category text, family text, confidence smallint,
             first_stamp float8, last_stamp float8) on commit drop""")
@@ -140,8 +206,10 @@ def replace_snapshot(db, source, rows):
             raise ValueError("Storage guard")
 
 
-def sync(dsn):
+def sync(dsn, sources=None):
     for source, hours in HOURS.items():
+        if sources is not None and source not in sources:
+            continue
         if source in (FOX,MB,HAUS) and not os.getenv("ABUSECH_AUTH_KEY"):
             continue
         with psycopg.connect(dsn, connect_timeout=6, prepare_threshold=None) as db:
@@ -215,6 +283,8 @@ def evidence(source, now, updated, match):
         category, family, confidence, first, last = match
         if source in CONTEXT:
             row = providers.record(source, CONTEXT[source] + ". Context only.", status="Context")
+            if source == CIP:
+                row["classification"] = providers.clean_fields({"Feed details": category, "C2 tag": family})
         else:
             row = providers.dated(source, "Exact malware-associated feed match", "strong", (last or first).timestamp())
             row["classification"] = providers.clean_fields({"Threat": category, "Family": family,
@@ -228,5 +298,10 @@ def evidence(source, now, updated, match):
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--criminal-ip-only", action="store_true")
+    parser.add_argument("--github-only", action="store_true")
+    args = parser.parse_args()
     load_dotenv(Path(__file__).resolve().parents[1]/".env", interpolate=False)
-    sync(os.environ["DATABASE_URL"])
+    sync(os.environ["DATABASE_URL"], [CIP,IPS,TIF] if args.github_only else [CIP] if args.criminal_ip_only else None)
