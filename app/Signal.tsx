@@ -190,7 +190,7 @@ export default function Guide({
               </summary>
               <p>
                 Database checks compare exact hosts, IP addresses and file hashes against
-                ThreatFox, MalwareBazaar, URLhaus, IPsum and HaGeZi TIF Mini.
+                ThreatFox, MalwareBazaar, URLhaus, IPsum, Criminal IP C2 Daily and HaGeZi TIF Mini.
                 Feed coverage varies by indicator type. Missing records cannot establish safety.
               </p>
             </details>

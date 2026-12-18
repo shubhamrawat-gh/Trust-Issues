@@ -96,6 +96,24 @@ export default function Page() {
   const ref = useRef<HTMLInputElement>(null),
     seq = useRef(0);
   useEffect(() => {
+    // Consume the one-shot dashboard action before any async work or React remount.
+    if (location.pathname === "/dashboard/ioc%20checker") {
+      try {
+        const raw = sessionStorage.getItem("pendingFeedCheck");
+        sessionStorage.removeItem("pendingFeedCheck");
+        if (raw) {
+          const { value, recipients, at } = JSON.parse(raw);
+          const item = identify(value);
+          const age = Date.now() - at;
+          if (item && age >= 0 && age < 60000 && Array.isArray(recipients) && recipients.length) {
+            setInput(value);
+            void run(item, recipients);
+          } else setError("Check expired. Reopen the record to try again.");
+        }
+      } catch {
+        setError("Could not read the dashboard selection. Paste the indicator to check it.");
+      }
+    }
     const controller = new AbortController();
     fetch("/api/config", { signal: controller.signal })
       .then((response) => (response.ok ? response.json() : null))
@@ -118,17 +136,17 @@ export default function Page() {
     setError("");
     setResult(null);
   }
-  async function run({ value: target, kind }: Candidate) {
+  async function run({ value: target, kind }: Candidate, approved?: string[]) {
     const ticket = ++seq.current;
     setScan({
       target,
-      providers: routes[kind] ?? [],
+      providers: approved ?? routes[kind] ?? [],
     });
     window.scrollTo(0, 0);
     setError("");
     setResult(null);
     try {
-      let recipients = routes[kind];
+      let recipients = approved ?? routes[kind];
       if (!recipients) {
         const config = await fetch("/api/config");
         if (!config.ok)
@@ -202,6 +220,7 @@ export default function Page() {
               alt="TrustIssues"
             />
           </button>
+          <a href="/dashboard" style={{marginLeft:"auto",marginRight:14,color:"inherit",fontSize:14,fontWeight:550,textDecoration:"none"}}>Dashboard</a>
           <a
             className="githubLink"
             href="https://github.com/shubhamrawat-gh/Trust-Issues"

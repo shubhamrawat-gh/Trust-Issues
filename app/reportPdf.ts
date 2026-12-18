@@ -196,6 +196,33 @@ export function documentFor(r: Result, url: boolean): TDocumentDefinitions {
     section("Recommended action"),
     { text: r.action, bold: true },
     note(nextStep(r)),
+    ...(r.voting
+      ? [
+          section("Provider vote"),
+          {
+            text:
+              r.voting.vote +
+              " · " +
+              (r.voting.quarantine
+                ? "Quarantine (review only)"
+                : "No quarantine tag"),
+            bold: true,
+          },
+          {
+            text:
+              Object.keys(r.voting.voters).length +
+              " of 3 verdicts available · " +
+              r.voting.positive +
+              " flagged malware",
+          },
+          ...Object.entries(r.voting.voters).map(([name, flag]) => ({
+            text: name + (flag ? " · Flagged" : " · Lower risk"),
+          })),
+          note(
+            "Three verdicts are required. Missing evidence cannot establish safety. Nothing was blocked.",
+          ),
+        ]
+      : []),
     section("Evidence register"),
     table(
       ["Source", "Outcome", "Finding", "Priority"],

@@ -12,6 +12,12 @@ import {
   ChevronDown,
 } from "lucide-react";
 export type Result = {
+  voting?: {
+    vote: string;
+    positive: number;
+    voters: Record<string, boolean>;
+    quarantine: boolean;
+  };
   databaseOnly?: boolean;
   favicon?: string;
   policy: string;
@@ -231,6 +237,52 @@ export default function Report({
           </section>
           <Findings r={r} />
         </div>
+        {r.voting && (
+          <section className="interpret" aria-label="Provider vote">
+            <h2>Provider vote</h2>
+            <div>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 12,
+                  marginBottom: 8,
+                }}
+              >
+                <strong>{r.voting.vote}</strong>
+                <span
+                  style={{
+                    fontSize: 13,
+                    padding: "4px 9px",
+                    borderRadius: 6,
+                    background: r.voting.quarantine ? "#fff0d7" : "#eee",
+                    color: r.voting.quarantine ? "#794208" : "#333",
+                  }}
+                >
+                  {r.voting.quarantine
+                    ? "Quarantine · review only"
+                    : "No quarantine tag"}
+                </span>
+              </div>
+              <p>
+                {Object.keys(r.voting.voters).length} of 3 verdicts available ·{" "}
+                {r.voting.positive} flagged malware
+              </p>
+              {Object.entries(r.voting.voters).map(([name, flag]) => (
+                <p key={name}>
+                  {name} · {flag ? "Flagged" : "Lower risk"}
+                </p>
+              ))}
+              <p>
+                {r.voting.vote === "Unknown"
+                  ? "Three verdicts are required. Missing or outdated reports and context alone don’t count."
+                  : "The vote is separate from risk priority and cannot guarantee safety."}{" "}
+                Nothing was blocked.
+              </p>
+            </div>
+          </section>
+        )}
         <section className="interpret">
           <h2>
             <FileText size={19} /> Assessment
